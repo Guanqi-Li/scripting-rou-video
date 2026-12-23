@@ -1,6 +1,6 @@
 import {
   AVPlayerView, Button, FlowLayout, HStack, Image, LazyHStack, LazyVStack,
-  Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
+  Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
   ScrollView, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
   ZStack, useEffect, useObservable, useRef, useState,
 } from "scripting"
@@ -36,6 +36,16 @@ const runtime = globalThis as {
     onError?: (message: string) => void
   }
   Device?: { screen: { width: number } }
+  // Dialog 是运行时全局，不从 scripting 导入（导入得到 undefined）。
+  Dialog?: {
+    actionSheet(options: {
+      title: string
+      actions: { label: string; destructive?: boolean }[]
+    }): Promise<number | null>
+    alert(options: {
+      title: string; message: string; buttonLabel: string
+    }): Promise<void>
+  }
 }
 const easeOut = (duration: number): Anim | undefined => {
   try { return runtime.Animation?.easeOut(duration) } catch { return undefined }
@@ -267,9 +277,24 @@ function MenuPicker({ title, value, options, onPick }: {
   // 标签和值字号统一 subheadline；给足最长选项 + 箭头的横向宽度，一行不折行。
   // 保持紧凑高度（v1.2.0 上下内边距 11 撑出大块空白，真机反馈太高），
   // 只留小内边距扩大命中范围，不加背景/边框，不做胶囊。
+  // 不用原生 Menu：真机上视频栏的 Menu 标签完全点不到、点击穿透打开下面
+  // 视频卡（剧集栏同样的 Menu 却能点，v1.2.0 把区域做宽也无效），根因在
+  // Menu 标签命中。改普通 Button（整块标签 contentShape 可点）+ 点击弹原生
+  // actionSheet 选选项，四处统一，保证点得开且不穿透。
   const longest = Math.max(...options.map(option => option.label.length), 2)
   const valueWidth = longest * 17 + 8
-  return <Menu label={
+  async function pick() {
+    try {
+      const choice = await runtime.Dialog?.actionSheet({
+        title,
+        actions: options.map(option => ({
+          label: option.value === value ? `✓ ${option.label}` : option.label,
+        })),
+      })
+      if (choice != null && options[choice]) onPick(options[choice].value)
+    } catch { /* 取消或弹窗失败都不改值 */ }
+  }
+  return <Button buttonStyle="plain" action={() => { void pick() }}>
     <HStack spacing={8}
         padding={{ horizontal: 8, vertical: 4 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
@@ -281,12 +306,7 @@ function MenuPicker({ title, value, options, onPick }: {
           foregroundStyle="#007aff" />
       </HStack>
     </HStack>
-  }>
-    {options.map(option =>
-      <Button key={option.value || "default"} title={option.label}
-        systemImage={option.value === value ? "checkmark" : undefined}
-        action={() => onPick(option.value)} />)}
-  </Menu>
+  </Button>
 }
 
 // ---------- 分页列表（自动加载更多，失败可点按重试） ----------
@@ -342,19 +362,13 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
 
   const hasMore = items.value.length > 0 &&
     (total.value === 0 || items.value.length < total.value)
-  // header（分类 chip + 排序/状态行）固定在滚动列表上方，不进 LazyVStack：
-  // v1.2.0 真机上视频栏排序点击穿透打开了下面视频卡片，两层分离后不重叠。
-  return <VStack spacing={0} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
-      background={BG}>
-    {header
-      ? <VStack alignment="leading" spacing={0} background={BG}
-          padding={{ top: 6, bottom: 6 }}>
-          {header as never}
-        </VStack>
-      : null}
-    <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+  // header（分类 chip + 排序/状态行）放在滚动区内随列表一起滚动
+  // （用户不要固定表头）；排序点不到的根因在 Menu 标签命中，已在
+  // MenuPicker 改 Button+actionSheet，不靠固定表头绕。
+  return <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
     <LazyVStack alignment="leading" spacing={14}
-      padding={{ top: 8, bottom: 40 }}>
+      padding={{ top: 10, bottom: 40 }}>
+      {header as never}
       <VStack alignment="leading" spacing={14} padding={{ horizontal: 12 }}>
         <StateView loading={loading.value} error={error.value}
           empty={!items.value.length} onRetry={() => void load(1)} />
@@ -388,8 +402,7 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
             : null}
       </VStack>
     </LazyVStack>
-    </ScrollView>
-  </VStack>
+  </ScrollView>
 }
 
 // ---------- 推入页面 ----------
@@ -423,7 +436,17 @@ function PushContent({ push }: { push: Push }) {
 function destination(push: { value: Push | null; setValue: (v: Push | null) => void }) {
   return {
     isPresented: push.value != null,
-    onChanged: (value: boolean) => { if (!value) push.setValue(null) },
+    onChanged: (value: boolean) => {
+      if (!value) {
+        // 真正 pop 返回（右滑完成/点返回）才触发：全屏进出不触发、
+        // 滑一半取消不触发。组件卸载清理真机没触发暂停（详情内容被
+        // 导航保留），改在这里暂停缓存播放器，只暂停不释放，保留
+        // 进度和不重拉。各页共用 destination，pop 任何推入页时暂停
+        // 都无害；从相关视频返回旧详情时暂停的是相关视频播放器。
+        pauseCachedPlayer()
+        push.setValue(null)
+      }
+    },
     content: push.value ? <PushContent push={push.value} /> : <Text>加载中…</Text>,
   }
 }
@@ -432,7 +455,8 @@ function destination(push: { value: Push | null; setValue: (v: Push | null) => v
 // v1.3.0 重构（真机结论）：进全屏时内联视图会触发 onDisappear，v1.2.0 的
 // onDisappear+600ms 释放被误触发，导致全屏重新拉地址从头播、最小化按钮失效。
 // 现在完全不用 onDisappear：进/退全屏不插手，同一播放器进全屏；真正离开
-// 详情靠组件卸载暂停；退出只暂停不释放，模块级缓存单个播放器，重新点进
+// 详情靠 destination() 的 pop 信号暂停（卸载清理真机没触发，详情被导航
+// 保留）；退出只暂停不释放，模块级缓存单个播放器，重新点进
 // 同一个视频复用缓存、保留进度、不重新拉地址；换视频/切选集/跳相关视频时
 // 新 PlayerBlock 准备前释放旧缓存，旧的不在后台出声。
 type AVPlayerInstance = InstanceType<NonNullable<typeof runtime.AVPlayer>>
@@ -443,6 +467,12 @@ type CachedPlayer = {
 }
 let cachedPlayer: CachedPlayer | null = null
 let prepareSeq = 0       // 让过期异步准备失效，避免覆盖更新的播放器
+
+/** 只暂停缓存播放器，不释放：保留进度，重新点进同一视频不重拉地址。
+ *  由 destination() 的 pop 信号调用（见上）。 */
+function pauseCachedPlayer() {
+  try { cachedPlayer?.player.pause() } catch { /* ignore */ }
+}
 
 function releaseCachedPlayer() {
   const cached = cachedPlayer
@@ -976,30 +1006,48 @@ function WatchingCarousel({ items, onOpen }: {
 }) {
   const count = items.length
   // 不循环（用户明确不要）：真实卡数左右 paging 滑动，到头停住。
-  // scrollPosition 绑当前卡索引；文档要求 scrollTargetLayout 直接子节点
-  // 用 key 标 id，v1.2.0 的 key 挂在自定义 Pressable 组件上没映射到原生
-  // 视图，索引变空、指示点全空白。现在直接子节点是原生 VStack 并挂
-  // key={index}；索引再做钳制并保留上次有效值，任何情况不全灭。
-  const pos = useObservable(0)
-  const lastIndex = useRef(0)
+  // 指示点跟踪换文档 demo 的确切形式：useState<string|null> +
+  // scrollPosition={{value,onChanged,anchor:"leading"}}，卡 key 用字符串
+  // card-${index}（v1.3.0 的 Observable<number>+key={index} 真机仍不跟随）。
+  // 再加 onScrollTargetVisibilityChange 第二路跟踪（文档说可共存），
+  // 任一路更新当前索引；索引钳制，任何情况指示点不全空白。
+  const [visibleId, setVisibleId] = useState<string | null>("card-0")
+  const [realIndex, setRealIndex] = useState(0)
   const width = screenWidth() - 24
   const height = Math.round(width * 9 / 16)
-  const raw = pos.value
-  if (typeof raw === "number" && Number.isFinite(raw) && count > 0) {
-    lastIndex.current = Math.min(Math.max(Math.round(raw), 0), count - 1)
+  function trackId(id: string | number | null) {
+    if (typeof id !== "string") return
+    const match = /^card-(\d+)$/.exec(id)
+    if (!match || count <= 0) return
+    const next = Math.min(Math.max(Number(match[1]), 0), count - 1)
+    setRealIndex(next)
   }
-  const realIndex = count > 0
-    ? Math.min(Math.max(lastIndex.current, 0), count - 1)
+  const dotIndex = count > 0
+    ? Math.min(Math.max(realIndex, 0), count - 1)
     : 0
 
   return <VStack alignment="leading" spacing={10}>
     <Text font="headline" padding={{ horizontal: 12 }}>大家正在看</Text>
     <ScrollView axes="horizontal" scrollIndicator="never"
         scrollTargetBehavior="paging"
-        scrollPosition={pos}>
+        scrollPosition={{
+          value: visibleId,
+          onChanged: (id: string | number | null) => {
+            setVisibleId(typeof id === "string" ? id : null)
+            trackId(id)
+          },
+          anchor: "leading",
+        }}
+        onScrollTargetVisibilityChange={{
+          idType: "string",
+          threshold: 0.5,
+          onChanged: (ids: string[] | number[]) => {
+            if (ids.length) trackId(ids[0])
+          },
+        }}>
       <LazyHStack spacing={0} scrollTargetLayout>
         {items.map((item, index) =>
-          <VStack key={index} alignment="center" spacing={0}
+          <VStack key={`card-${index}`} alignment="center" spacing={0}
               frame={{ width: screenWidth() }}>
             <Pressable action={() => onOpen(item)}>
               <VStack alignment="leading" spacing={6} frame={{ width }}>
@@ -1023,10 +1071,10 @@ function WatchingCarousel({ items, onOpen }: {
     <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "center" }}>
       {items.map((item, index) =>
         <Rectangle key={item.id}
-          fill={index === realIndex ? ACCENT : "rgba(120,120,128,0.35)"}
-          frame={{ width: index === realIndex ? 16 : 6, height: 6 }}
+          fill={index === dotIndex ? ACCENT : "rgba(120,120,128,0.35)"}
+          frame={{ width: index === dotIndex ? 16 : 6, height: 6 }}
           clipShape="capsule"
-          animation={{ animation: easeOut(0.2), value: realIndex }} />)}
+          animation={{ animation: easeOut(0.2), value: dotIndex }} />)}
     </HStack>
   </VStack>
 }
@@ -1524,7 +1572,7 @@ async function main() {
       modalPresentationStyle: "fullScreen",
     })
   } catch {
-    await Dialog.alert({
+    await runtime.Dialog?.alert({
       title: "肉视频",
       message: "脚本界面启动失败，请更新 Scripting 后重试。",
       buttonLabel: "好",
