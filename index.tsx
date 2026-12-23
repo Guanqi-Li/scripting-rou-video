@@ -1087,6 +1087,13 @@ function WatchingCarousel({ items, onOpen }: {
 }
 
 // ---------- 首页 ----------
+/** 首页板块只显示能铺满整行的数量：向下取列数的倍数（10→9、11→9、
+ * 12→12，3 列；11→10、12→12，2 列）；总数不足一整行时全显示。 */
+function fullRows<T>(items: T[], cols: number): T[] {
+  const count = Math.floor(items.length / cols) * cols
+  return count > 0 ? items.slice(0, count) : items
+}
+
 function HomePage({ active }: { active: boolean }) {
   const data = useObservable<ReturnType<typeof parseHome> | null>(null)
   const loading = useObservable(false)
@@ -1160,7 +1167,8 @@ function HomePage({ active }: { active: boolean }) {
                 : null}
             </HStack>
             <GridRows
-              items={section.items}
+              items={fullRows(section.items,
+                section.items[0]?.kind === "series" ? 3 : 2)}
               cols={section.items[0]?.kind === "series" ? 3 : 2}
               onOpen={item => push.setValue(pushForItem(item))} />
           </VStack>)}
