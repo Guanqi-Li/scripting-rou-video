@@ -286,7 +286,7 @@ function MenuPicker({ title, value, options, onPick }: {
       zIndex={1}
       label={
     <HStack spacing={8}
-        padding={{ horizontal: 8, vertical: 4 }}
+        padding={{ horizontal: 4, vertical: 4 }}
         frame={{ height: 32 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
       <Text font="subheadline" foregroundStyle="secondaryLabel">{title}</Text>
@@ -975,7 +975,7 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
           label: toSimplified(entry.id) + (entry.count ? ` ${entry.count}` : ""),
         }))]}
       value={tag.value} onPick={value => tag.setValue(value)} />
-    <HStack spacing={12} padding={{ horizontal: 12 }}>
+    <HStack spacing={0} padding={{ horizontal: 12 }}>
       <Spacer />
       <MenuPicker title="排序" value={sort.value} options={SERIES_SORTS}
         onPick={value => sort.setValue(value)} />
