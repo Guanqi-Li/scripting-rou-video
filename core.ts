@@ -3,11 +3,19 @@ export const BASE = "https://rou.video"
 const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1"
 
 // --- 繁转简（界面文字用；标题优先用页面自带的简体隐藏块） ---
-const T2S: Record<string, string> = { "視": "视", "頻": "频", "劇": "剧", "國": "国", "產": "产", "傳": "传", "選": "选", "熱": "热", "門": "门", "尋": "寻", "類": "类", "標": "标", "籤": "签", "簡": "简", "關": "关", "這": "这", "裡": "里", "麼": "么", "們": "们", "為": "为", "觀": "观", "萬": "万", "週": "周", "結": "结", "連": "连", "載": "载", "態": "态", "剛": "刚", "發": "发", "歡": "欢", "數": "数", "頁": "页", "條": "条", "個": "个", "顯": "显", "從": "从", "開": "开", "還": "还", "沒": "没", "時": "时", "長": "长", "鐘": "钟", "於": "于", "內": "内", "後": "后", "點": "点", "擊": "击", "進": "进", "來": "来", "過": "过", "對": "对", "與": "与", "將": "将", "應": "应", "該": "该", "讓": "让", "給": "给", "說": "说", "話": "话", "語": "语", "認": "认", "識": "识", "讀": "读", "寫": "写", "聽": "听", "見": "见", "買": "买", "賣": "卖", "錢": "钱", "問": "问", "間": "间", "題": "题", "風": "风", "雲": "云", "電": "电", "車": "车", "馬": "马", "龍": "龙", "鳳": "凤", "龜": "龟", "齊": "齐", "齒": "齿", "齡": "龄", "夢": "梦", "貓": "猫", "亂": "乱", "倫": "伦", "單": "单", "親": "亲", "媽": "妈", "課": "课", "膚": "肤", "藝": "艺", "術": "术", "濕": "湿", "掰": "掰", "瘋": "疯", "無": "无", "套": "套", "喬": "乔", "膽": "胆", "約": "约", "紋": "纹", "魚": "鱼", "離": "离", "婦": "妇", "當": "当", "藥": "药", "佔": "占", "兒": "儿", "則": "则", "繩": "绳", "頸": "颈", "絕": "绝", "奪": "夺", "現": "现", "宮": "宫", "綠": "绿", "帽": "帽" }
+const T2S: Record<string, string> = { "視": "视", "頻": "频", "劇": "剧", "國": "国", "產": "产", "傳": "传", "選": "选", "熱": "热", "門": "门", "尋": "寻", "類": "类", "標": "标", "籤": "签", "簡": "简", "關": "关", "這": "这", "裡": "里", "麼": "么", "們": "们", "為": "为", "觀": "观", "萬": "万", "週": "周", "結": "结", "連": "连", "載": "载", "態": "态", "剛": "刚", "發": "发", "歡": "欢", "數": "数", "頁": "页", "條": "条", "個": "个", "顯": "显", "從": "从", "開": "开", "還": "还", "沒": "没", "時": "时", "長": "长", "鐘": "钟", "於": "于", "內": "内", "後": "后", "點": "点", "擊": "击", "進": "进", "來": "来", "過": "过", "對": "对", "與": "与", "將": "将", "應": "应", "該": "该", "讓": "让", "給": "给", "說": "说", "話": "话", "語": "语", "認": "认", "識": "识", "讀": "读", "寫": "写", "聽": "听", "見": "见", "買": "买", "賣": "卖", "錢": "钱", "問": "问", "間": "间", "題": "题", "風": "风", "雲": "云", "電": "电", "車": "车", "馬": "马", "龍": "龙", "鳳": "凤", "龜": "龟", "齊": "齐", "齒": "齿", "齡": "龄", "夢": "梦", "貓": "猫", "亂": "乱", "倫": "伦", "單": "单", "親": "亲", "媽": "妈", "課": "课", "膚": "肤", "藝": "艺", "術": "术", "濕": "湿", "掰": "掰", "瘋": "疯", "無": "无", "套": "套", "喬": "乔", "膽": "胆", "約": "约", "紋": "纹", "魚": "鱼", "離": "离", "婦": "妇", "當": "当", "藥": "药", "佔": "占", "兒": "儿", "則": "则", "繩": "绳", "頸": "颈", "絕": "绝", "奪": "夺", "現": "现", "宮": "宫", "綠": "绿", "帽": "帽", "總": "总", "體": "体", "屬": "属", "廠": "厂", "製": "制", "俠": "侠", "懸": "悬", "娛": "娱", "樂": "乐", "襪": "袜", "靈": "灵", "異": "异", "誘": "诱", "學": "学", "寶": "宝", "調": "调", "東": "东", "業": "业", "華": "华", "凍": "冻", "攝": "摄", "陰": "阴", "際": "际", "愛": "爱", "領": "领", "蘿": "萝", "絕": "绝", "鳴": "鸣", "島": "岛", "場": "场", "啟": "启", "頭": "头", "髮": "发", "歡": "欢", "歡": "欢", "選": "选", "門": "门", "尋": "寻", "類": "类", "標": "标", "籤": "签", "精": "精", "絕": "绝" }
 export function toSimplified(text: string): string {
   let out = ""
   for (const ch of text) out += T2S[ch] ?? ch
   return out
+}
+
+/** 名字匹配：简体输入能筛繁体名（两边都转简体再比），原样也匹配。 */
+export function matchesName(name: string, query: string): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  return name.toLowerCase().includes(q) ||
+    toSimplified(name).toLowerCase().includes(toSimplified(q).toLowerCase())
 }
 
 export function decodeEntities(text: string): string {
@@ -322,6 +330,62 @@ export function parseSeriesDetail(html: string): SeriesDetail {
     meta, description, tags, episodes,
     similar: parseCards(sectionBody(html, "你可能也喜歡"), "series"),
   }
+}
+
+// --- 探索分类 /cat ---
+// 全量数据在 SSR 内嵌的 taxonomy 里（cats/genre/byParent），渲染只露一部分，
+// 内嵌的是全的：主分类带 coverImageUrl，子分类 200 个都在 byParent。
+export type CatMain = { id: string; count: number; kids: number; cover: string }
+export type CatTag = { id: string; count: number }
+export type CatGroup = { parent: string; tags: CatTag[] }
+export type CategoryData = {
+  main: CatMain[]
+  genre: CatTag[]
+  groups: CatGroup[]
+}
+
+function parseCatEntries(seg: string): (CatTag & { kids?: number; cover?: string })[] {
+  const out: (CatTag & { kids?: number; cover?: string })[] = []
+  const re = /\{id:"([^"]+)",count:(\d+)(?:,kids:(\d+),coverImageUrl:"([^"]*)")?\}/g
+  for (const m of seg.matchAll(re)) {
+    out.push({
+      id: m[1], count: Number(m[2]),
+      kids: m[3] ? Number(m[3]) : undefined,
+      cover: m[4] ? decodeEntities(m[4]) : undefined,
+    })
+  }
+  return out
+}
+
+export function parseCategoryPage(html: string): CategoryData {
+  const taxIdx = html.indexOf("taxonomy:")
+  const scope = taxIdx >= 0 ? html.slice(taxIdx) : html
+  const catsIdx = scope.indexOf("cats:")
+  const genreIdx = scope.indexOf("genre:")
+  const byIdx = scope.indexOf("byParent:")
+  if (catsIdx < 0 || genreIdx < 0 || byIdx < 0) {
+    return { main: [], genre: [], groups: [] }
+  }
+  const main = parseCatEntries(scope.slice(catsIdx, genreIdx)).map(entry => ({
+    id: entry.id, count: entry.count,
+    kids: entry.kids ?? 0, cover: entry.cover ?? "",
+  }))
+  const genre = parseCatEntries(scope.slice(genreIdx, byIdx))
+    .map(entry => ({ id: entry.id, count: entry.count }))
+  let bySeg = scope.slice(byIdx)
+  const adsIdx = bySeg.indexOf(",ads:")
+  if (adsIdx >= 0) bySeg = bySeg.slice(0, adsIdx)
+  const groups: CatGroup[] = []
+  const headerRe = /(?:^|[,{])(?:"([^"]+)"|([A-Za-z]+)):\$R\[\d+\]=\[/g
+  const headers = [...bySeg.matchAll(headerRe)]
+  headers.forEach((header, i) => {
+    const start = (header.index ?? 0) + header[0].length
+    const end = i + 1 < headers.length ? headers[i + 1].index : bySeg.length
+    const tags = parseCatEntries(bySeg.slice(start, end))
+      .map(entry => ({ id: entry.id, count: entry.count }))
+    groups.push({ parent: header[1] ?? header[2], tags })
+  })
+  return { main, genre, groups }
 }
 
 // --- PNG 包裹解包（播放流） ---

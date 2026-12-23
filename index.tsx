@@ -1,18 +1,17 @@
 import {
-  AVPlayerView, Button, HStack, Image, LazyVStack, Navigation,
-  NavigationStack, Picker, ProgressView, Rectangle, Script, ScrollView,
-  Spacer, Tab as NativeTab, TabView, Text, TextField, VStack, ZStack,
-  useEffect, useMemo, useObservable, useRef, useState,
+  AVPlayerView, Button, FlowLayout, HStack, Image, LazyHStack, LazyVStack,
+  Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
+  ScrollView, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
+  ZStack, useEffect, useObservable, useRef, useState,
 } from "scripting"
 import {
-  Item, fetchText, parseCards, parseHome, parseSearchCounts,
-  parseSearchHome, parseSeriesDetail, parseSeriesTags, parseSiblings,
-  parseTotal, parseVideoDetail, toSimplified,
+  Item, fetchText, matchesName, parseCards, parseCategoryPage, parseHome,
+  parseSearchCounts, parseSearchHome, parseSeriesDetail, parseSeriesTags,
+  parseSiblings, parseTotal, parseVideoDetail, toSimplified,
 } from "./core"
 import { prepareStream } from "./proxy"
 
 type Anim = unknown
-type ThumbImage = { width: number; height: number }
 const runtime = globalThis as {
   Animation?: { easeOut(duration?: number): Anim }
   withAnimation?: (animation: Anim, body: () => void) => Promise<void>
@@ -24,17 +23,7 @@ const runtime = globalThis as {
     dispose(): void
     onError?: (message: string) => void
   }
-  UIImage?: { fromData(data: unknown): ThumbImage | null; fromFile?(path: string): ThumbImage | null }
-  Data?: { fromUint8Array(bytes: Uint8Array): unknown }
   Device?: { screen: { width: number } }
-  FileManager?: {
-    documentsDirectory: string
-    exists(path: string): Promise<boolean>
-    existsSync?(path: string): boolean
-    createDirectory(path: string, intermediate?: boolean): Promise<void>
-    writeAsBytes(path: string, bytes: Uint8Array): Promise<void>
-    remove(path: string): Promise<void>
-  }
 }
 const easeOut = (duration: number): Anim | undefined => {
   try { return runtime.Animation?.easeOut(duration) } catch { return undefined }
@@ -42,7 +31,7 @@ const easeOut = (duration: number): Anim | undefined => {
 const screenWidth = () => runtime.Device?.screen.width ?? 390
 const ACCENT = "#e11d48"
 const BG = "#ffffff"
-const VERSION = "1.0.0"
+const VERSION = "1.1.0"
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : "加载失败，检查网络后重试"
 
@@ -52,109 +41,7 @@ function hideKeyboard() {
   } catch { /* ignore */ }
 }
 
-// ---------- 图片：磁盘缓存 + FIFO 队列（封面是明文 jpg） ----------
-type LoadedImage = { path: string; image?: ThumbImage }
-const imageCache = new Map<string, LoadedImage>()
-const imageInflight = new Map<string, Promise<LoadedImage | null>>()
-let imageActive = 0
-const imageWaiters: { url: string; resolve: () => void }[] = []
-function boostImage(url: string) {
-  const index = imageWaiters.findIndex(waiter => waiter.url === url)
-  if (index > 0) imageWaiters.unshift(imageWaiters.splice(index, 1)[0])
-}
-function cacheDir(): string | null {
-  const docs = runtime.FileManager?.documentsDirectory
-  return docs ? `${docs}/rou-video-image-cache` : null
-}
-function cachePath(url: string): string | null {
-  const dir = cacheDir()
-  if (!dir) return null
-  let hash = 5381
-  for (let i = 0; i < url.length; i++) hash = ((hash << 5) + hash + url.charCodeAt(i)) >>> 0
-  return `${dir}/${hash.toString(16)}-${url.length}.jpg`
-}
-const diskMiss = new Set<string>()
-function cachedFilePath(url: string): string | null {
-  if (diskMiss.has(url)) return null
-  const path = cachePath(url)
-  if (!path || !runtime.FileManager?.existsSync) return null
-  try {
-    if (runtime.FileManager.existsSync(path)) return path
-  } catch { /* ignore */ }
-  diskMiss.add(url)
-  return null
-}
-let cacheDirReady: Promise<void> | null = null
-function ensureCacheDir(): Promise<void> {
-  if (!cacheDirReady) {
-    cacheDirReady = (async () => {
-      const dir = cacheDir()
-      if (dir && runtime.FileManager && !(await runtime.FileManager.exists(dir))) {
-        await runtime.FileManager.createDirectory(dir, true)
-      }
-    })().catch(() => {})
-  }
-  return cacheDirReady
-}
-async function clearImageCache(): Promise<void> {
-  imageCache.clear()
-  diskMiss.clear()
-  const dir = cacheDir()
-  if (dir && runtime.FileManager) {
-    try { await runtime.FileManager.remove(dir) } catch { /* already gone */ }
-  }
-  cacheDirReady = null
-}
-
-async function loadImage(url: string): Promise<LoadedImage | null> {
-  const cached = imageCache.get(url)
-  if (cached) return cached
-  const onDisk = cachedFilePath(url)
-  if (onDisk) {
-    const loaded: LoadedImage = { path: onDisk }
-    try { loaded.image = runtime.UIImage?.fromFile?.(onDisk) ?? undefined } catch { /* ignore */ }
-    imageCache.set(url, loaded)
-    return loaded
-  }
-  const inflight = imageInflight.get(url)
-  if (inflight) return inflight
-  const task = (async () => {
-    if (imageActive >= 6) await new Promise<void>(resolve => imageWaiters.push({ url, resolve }))
-    imageActive++
-    try {
-      const response = await fetch(url, { headers: { "Referer": "https://rou.video/home" } })
-      if (!response.ok) return null
-      const data = await (response as {
-        data(): Promise<{ toUint8Array(): Uint8Array | null }>
-      }).data()
-      const bytes = data.toUint8Array()
-      if (!bytes || bytes.length < 100) return null
-      const path = cachePath(url)
-      if (!path || !runtime.FileManager) return null
-      void ensureCacheDir()
-        .then(() => runtime.FileManager!.writeAsBytes(path, bytes))
-        .catch(() => {})
-      diskMiss.delete(url)
-      const loaded: LoadedImage = { path }
-      try {
-        const plainData = runtime.Data?.fromUint8Array(bytes)
-        const image = plainData ? runtime.UIImage?.fromData(plainData) : null
-        if (image) loaded.image = image
-      } catch { /* ignore */ }
-      imageCache.set(url, loaded)
-      return loaded
-    } catch {
-      return null
-    } finally {
-      imageActive--
-      imageWaiters.shift()?.resolve()
-      imageInflight.delete(url)
-    }
-  })()
-  imageInflight.set(url, task)
-  return task
-}
-
+// ---------- 图片：每次直接拉取，不保存本地 ----------
 function ImagePlaceholder({ width, height, failed }: {
   width: number; height: number; failed?: boolean
 }) {
@@ -173,61 +60,21 @@ function ImagePlaceholder({ width, height, failed }: {
 }
 
 function RemoteImage({ url, width, height }: { url: string; width: number; height: number }) {
-  const initial = useMemo(() => {
-    const cached = imageCache.get(url)
-    if (cached) return cached
-    const path = cachedFilePath(url)
-    if (!path) return null
-    const loaded: LoadedImage = { path }
-    try { loaded.image = runtime.UIImage?.fromFile?.(path) ?? undefined } catch { /* ignore */ }
-    imageCache.set(url, loaded)
-    return loaded
-  }, [url])
-  const image = useObservable<LoadedImage | null>(initial)
   const failed = useObservable(false)
-  const started = useRef(false)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  function startLoad() {
-    if (started.current || image.value || timer.current) return
-    timer.current = setTimeout(() => {
-      timer.current = null
-      if (started.current) return
-      started.current = true
-      void loadImage(url).then(loaded => {
-        if (loaded) image.setValue(loaded)
-        else failed.setValue(true)
-      })
-    }, 150)
-  }
-  useEffect(() => {
-    const fallback = setTimeout(() => startLoad(), 900)
-    return () => clearTimeout(fallback)
-  }, [])
-  if (!url) return <ImagePlaceholder width={width} height={height} failed />
-  if (!image.value && failed.value) {
+  const attempt = useObservable(0)
+  if (!url || failed.value) {
     return <Button buttonStyle="plain" action={() => {
       failed.setValue(false)
-      started.current = false
-      startLoad()
+      attempt.setValue(attempt.value + 1)
     }}>
       <ImagePlaceholder width={width} height={height} failed />
     </Button>
   }
-  if (!image.value) {
-    return <ZStack onScrollVisibilityChange={{
-      threshold: 0.1,
-      onChanged: (visible: boolean) => { if (visible) { boostImage(url); startLoad() } },
-    }}>
-      <ImagePlaceholder width={width} height={height} />
-    </ZStack>
-  }
-  return image.value.image
-    ? <Image image={image.value.image} resizable scaleToFill
-        frame={{ width, height, alignment: "center" }}
-        clipShape={{ type: "rect", cornerRadius: 8 }} />
-    : <Image key={image.value.path} filePath={image.value.path} resizable scaleToFill
-        frame={{ width, height, alignment: "center" }}
-        clipShape={{ type: "rect", cornerRadius: 8 }} />
+  return <Image key={`${url}#${attempt.value}`} imageUrl={url} resizable scaleToFill
+    frame={{ width, height, alignment: "center" }}
+    clipShape={{ type: "rect", cornerRadius: 8 }}
+    placeholder={<ImagePlaceholder width={width} height={height} />}
+    onError={() => failed.setValue(true)} />
 }
 
 // ---------- 卡片 ----------
@@ -385,12 +232,25 @@ function MenuPicker({ title, value, options, onPick }: {
   options: { value: string; label: string }[]
   onPick: (value: string) => void
 }) {
-  return <HStack spacing={4}>
+  const current = options.find(option => option.value === value)?.label ?? ""
+  // 给足最长选项文字 + 箭头的横向宽度，一行显示不折行；字号与标签统一 footnote。
+  const longest = Math.max(...options.map(option => option.label.length), 2)
+  const valueWidth = longest * 14 + 6
+  return <HStack spacing={10}>
     <Text font="footnote" foregroundStyle="secondaryLabel">{title}</Text>
-    <Picker value={value} onChanged={onPick} pickerStyle="menu" title={title}>
+    <Menu label={
+      <HStack spacing={4} frame={{ width: valueWidth + 18, alignment: "leading" }}>
+        <Text font="footnote" lineLimit={1} foregroundStyle="#007aff"
+          frame={{ width: valueWidth, alignment: "leading" }}>{current}</Text>
+        <Image systemName="chevron.up.chevron.down" font={10}
+          foregroundStyle="#007aff" />
+      </HStack>
+    }>
       {options.map(option =>
-        <Text key={option.value || "default"} tag={option.value}>{option.label}</Text>)}
-    </Picker>
+        <Button key={option.value || "default"} title={option.label}
+          systemImage={option.value === value ? "checkmark" : undefined}
+          action={() => onPick(option.value)} />)}
+    </Menu>
   </HStack>
 }
 
@@ -490,7 +350,7 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
 // ---------- 推入页面 ----------
 type Push =
   | { type: "item"; item: Item }
-  | { type: "category"; tag: string }
+  | { type: "category"; tag: string; order?: string }
   | { type: "seriesList"; tag: string; fresh: boolean; title: string }
   | { type: "videoList"; order: string; title: string }
 
@@ -505,7 +365,8 @@ function PushContent({ push }: { push: Push }) {
       : <VideoDetailPage key={push.item.id} initial={push.item} />
   }
   if (push.type === "category") {
-    return <CategoryListPage key={push.tag} initialTag={push.tag} />
+    return <CategoryListPage key={`${push.tag}-${push.order ?? ""}`}
+      initialTag={push.tag} initialOrder={push.order ?? "createdAt"} />
   }
   if (push.type === "seriesList") {
     return <SeriesListPage key={`${push.tag}-${push.fresh}`}
@@ -858,10 +719,12 @@ function VideoListPage({ initialOrder, title, active = true, embedded = false }:
 }
 
 /** 分类列表：主分类 chip + 片商/子标签 chip + 排序。 */
-function CategoryListPage({ initialTag }: { initialTag: string }) {
+function CategoryListPage({ initialTag, initialOrder = "createdAt" }: {
+  initialTag: string; initialOrder?: string
+}) {
   const push = useObservable<Push | null>(null)
   const tag = useObservable(initialTag)
-  const order = useObservable("createdAt")
+  const order = useObservable(initialOrder)
   const siblings = useObservable<{ id: string; count: string }[]>([])
   const header = <VStack alignment="leading" spacing={8}>
     <ChipsRow
@@ -924,7 +787,7 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
           label: toSimplified(entry.id) + (entry.count ? ` ${entry.count}` : ""),
         }))]}
       value={tag.value} onPick={value => tag.setValue(value)} />
-    <HStack spacing={16} padding={{ horizontal: 12 }}>
+    <HStack spacing={24} padding={{ horizontal: 12 }}>
       <Spacer />
       <MenuPicker title="排序" value={sort.value} options={SERIES_SORTS}
         onPick={value => sort.setValue(value)} />
@@ -957,8 +820,57 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
     : pageShell(title, push, list)
 }
 
+function WatchingCarousel({ items, onOpen }: {
+  items: Item[]; onOpen: (item: Item) => void
+}) {
+  const page = useObservable(0)
+  const width = screenWidth() - 24
+  const height = Math.round(width * 9 / 16)
+  return <VStack alignment="leading" spacing={10}>
+    <Text font="headline" padding={{ horizontal: 12 }}>大家正在看</Text>
+    <ScrollView axes="horizontal" scrollIndicator="never"
+        scrollTargetBehavior="paging"
+        onScrollTargetVisibilityChange={{
+          idType: "number", threshold: 0.6,
+          onChanged: (ids: number[]) => {
+            if (ids.length) page.setValue(ids[0])
+          },
+        }}>
+      <LazyHStack spacing={0} scrollTargetLayout>
+        {items.map((item, index) =>
+          <Pressable key={index} action={() => onOpen(item)}>
+            <VStack alignment="center" spacing={0}
+                frame={{ width: screenWidth() }}>
+            <VStack alignment="leading" spacing={6} frame={{ width }}>
+              <ZStack alignment="topLeading" frame={{ width, height }}>
+                <RemoteImage url={item.cover} width={width} height={height} />
+                <Text font="title3" foregroundStyle="white"
+                  padding={{ horizontal: 8, vertical: 2 }}
+                  background={ACCENT}
+                  clipShape={{ type: "rect", cornerRadius: 6 }}
+                  offset={{ x: 8, y: 8 }}>{String(index + 1)}</Text>
+              </ZStack>
+              <Text font="subheadline" lineLimit={1}
+                frame={{ width, alignment: "leading" }}>{item.title}</Text>
+              <Text font={11} foregroundStyle="secondaryLabel"
+                frame={{ width, alignment: "leading" }}>{item.meta}</Text>
+            </VStack>
+            </VStack>
+          </Pressable>)}
+      </LazyHStack>
+    </ScrollView>
+    <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "center" }}>
+      {items.map((item, index) =>
+        <Rectangle key={item.id}
+          fill={index === page.value ? ACCENT : "rgba(120,120,128,0.35)"}
+          frame={{ width: index === page.value ? 16 : 6, height: 6 }}
+          clipShape="capsule" />)}
+    </HStack>
+  </VStack>
+}
+
 // ---------- 首页 ----------
-function HomePage({ active, onSearch }: { active: boolean; onSearch: () => void }) {
+function HomePage({ active }: { active: boolean }) {
   const data = useObservable<ReturnType<typeof parseHome> | null>(null)
   const loading = useObservable(false)
   const error = useObservable("")
@@ -1012,46 +924,11 @@ function HomePage({ active, onSearch }: { active: boolean; onSearch: () => void 
     <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
       <LazyVStack alignment="leading" spacing={18}
         padding={{ top: 12, bottom: 40 }}>
-        <VStack padding={{ horizontal: 12 }}>
-        <Button buttonStyle="plain" action={onSearch}>
-          <HStack spacing={8} padding={{ horizontal: 14, vertical: 10 }}
-            frame={{ width: screenWidth() - 24, alignment: "leading" }}
-            background="rgba(120,120,128,0.12)" clipShape="capsule">
-            <Image systemName="magnifyingglass" foregroundStyle="secondaryLabel" />
-            <Text foregroundStyle="secondaryLabel">找影片</Text>
-            <Spacer />
-          </HStack>
-        </Button>
-        </VStack>
         <StateView loading={loading.value} error={error.value} empty={!home}
           onRetry={() => void load()} />
         {home?.watching.length
-          ? <VStack alignment="leading" spacing={10}>
-              <Text font="headline" padding={{ horizontal: 12 }}>大家正在看</Text>
-              <ScrollView axes="horizontal" scrollIndicator="never">
-                <HStack spacing={12} padding={{ horizontal: 12 }}>
-                  {home.watching.map((item, index) => {
-                    const width = Math.round(screenWidth() * 0.72)
-                    const height = Math.round(width * 9 / 16)
-                    return <Pressable key={item.id}
-                      action={() => push.setValue(pushForItem(item))}>
-                      <VStack alignment="leading" spacing={6} frame={{ width }}>
-                        <ZStack alignment="topLeading" frame={{ width, height }}>
-                          <RemoteImage url={item.cover} width={width} height={height} />
-                          <Text font="title3" foregroundStyle="white"
-                            padding={{ horizontal: 8, vertical: 2 }}
-                            background={ACCENT}
-                            clipShape={{ type: "rect", cornerRadius: 6 }}
-                            offset={{ x: 8, y: 8 }}>{String(index + 1)}</Text>
-                        </ZStack>
-                        <Text font="subheadline" lineLimit={1}>{item.title}</Text>
-                        <Text font={11} foregroundStyle="secondaryLabel">{item.meta}</Text>
-                      </VStack>
-                    </Pressable>
-                  })}
-                </HStack>
-              </ScrollView>
-            </VStack>
+          ? <WatchingCarousel items={home.watching}
+              onOpen={item => push.setValue(pushForItem(item))} />
           : null}
         {home?.sections.map(section =>
           <VStack key={section.title} alignment="leading" spacing={10}
@@ -1075,42 +952,194 @@ function HomePage({ active, onSearch }: { active: boolean; onSearch: () => void 
   </VStack>
 }
 
-// ---------- 分类栏 ----------
-const CATEGORIES = [
-  { tag: "國產AV", label: "国产AV", icon: "film.fill", series: false },
-  { tag: "探花", label: "探花", icon: "camera.fill", series: false },
-  { tag: "自拍流出", label: "自拍流出", icon: "iphone", series: false },
-  { tag: "OnlyFans", label: "OnlyFans", icon: "star.fill", series: false },
-  { tag: "日本", label: "日本", icon: "globe.asia.australia.fill", series: false },
-  { tag: "AI短劇", label: "AI短剧", icon: "sparkles", series: true },
-]
-function CategoryPage() {
+// ---------- 分类栏（照原站 /cat 一页到底） ----------
+function CatPill({ label, count, onPick }: {
+  label: string; count?: number; onPick: () => void
+}) {
+  return <Button buttonStyle="plain" action={onPick}>
+    <HStack spacing={5} padding={{ horizontal: 12, vertical: 7 }}
+      background="rgba(120,120,128,0.10)"
+      clipShape={{ type: "rect", cornerRadius: 8 }}>
+      <Text font="footnote">{label}</Text>
+      {count != null
+        ? <Text font="footnote" foregroundStyle="secondaryLabel">
+            {count.toLocaleString()}
+          </Text>
+        : null}
+    </HStack>
+  </Button>
+}
+
+function CategoryPage({ active }: { active: boolean }) {
   const push = useObservable<Push | null>(null)
+  const data = useObservable<ReturnType<typeof parseCategoryPage> | null>(null)
+  const loading = useObservable(false)
+  const error = useObservable("")
+  const query = useObservable("")
+  const expanded = useObservable<Record<string, boolean>>({})
+  const started = useRef(false)
+
+  async function load() {
+    if (loading.value) return
+    loading.setValue(true)
+    error.setValue("")
+    try {
+      const parsed = parseCategoryPage(await fetchText("/cat"))
+      if (!parsed.main.length) throw new Error("分类数据解析失败")
+      data.setValue(parsed)
+      const initial: Record<string, boolean> = {}
+      parsed.groups.slice(0, 2).forEach(group => { initial[group.parent] = true })
+      expanded.setValue(initial)
+    } catch (caught) {
+      error.setValue(errorText(caught))
+    } finally {
+      loading.setValue(false)
+    }
+  }
+  useEffect(() => {
+    if (active && !started.current) {
+      started.current = true
+      void load()
+    }
+  }, [active])
+
+  const cat = data.value
   const tileW = Math.floor((screenWidth() - 24 - 12) / 2)
-  const rows = [CATEGORIES.slice(0, 2), CATEGORIES.slice(2, 4), CATEGORIES.slice(4, 6)]
+  const searching = query.value.trim().length > 0
+  const openTag = (tag: string, order?: string) =>
+    push.setValue({ type: "category", tag, order })
+
   return <VStack spacing={0} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
       navigationDestination={destination(push)}>
-    <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
-      <LazyVStack alignment="leading" spacing={14}
+    <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+        scrollDismissesKeyboard="interactively">
+      <LazyVStack alignment="leading" spacing={20}
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
-        <Text font="headline">探索分类</Text>
-        {rows.map((row, index) =>
-          <HStack key={index} spacing={12}>
-            {row.map(category =>
-              <Pressable key={category.tag} action={() => push.setValue(
-                category.series
-                  ? { type: "seriesList", tag: category.tag, fresh: false, title: category.label }
-                  : { type: "category", tag: category.tag })}>
-                <VStack alignment="leading" spacing={10}
-                  frame={{ width: tileW, height: 92, alignment: "leading" }}
-                  padding={14}
-                  background="rgba(225,29,72,0.07)"
-                  clipShape={{ type: "rect", cornerRadius: 12 }}>
-                  <Image systemName={category.icon} foregroundStyle={ACCENT} font="title3" />
-                  <Text font="headline">{category.label}</Text>
-                </VStack>
-              </Pressable>)}
-          </HStack>)}
+        <VStack alignment="leading" spacing={4}>
+          <Text font="title2">探索分类</Text>
+          <Text font="footnote" foregroundStyle="secondaryLabel">
+            按主分类、题材或片商，找到想看的内容。
+          </Text>
+        </VStack>
+        <StateView loading={loading.value} error={error.value} empty={!cat}
+          onRetry={() => void load()} />
+        {cat
+          ? <>
+              <VStack alignment="leading" spacing={10}>
+                <HStack>
+                  <Text font="headline">主分类</Text>
+                  <Spacer />
+                  <Text font="footnote" foregroundStyle="secondaryLabel">
+                    {`${cat.main.length} 个分类`}
+                  </Text>
+                </HStack>
+                {[0, 2, 4].map(rowStart =>
+                  <HStack key={rowStart} spacing={12} alignment="top">
+                    {cat.main.slice(rowStart, rowStart + 2).map((entry, i) =>
+                      <Pressable key={entry.id} action={() => openTag(entry.id)}>
+                        <ZStack alignment="bottomLeading"
+                            frame={{ width: tileW, height: 144 }}
+                            clipShape={{ type: "rect", cornerRadius: 12 }}>
+                          <RemoteImage url={entry.cover} width={tileW} height={144} />
+                          <Rectangle fill="rgba(7,19,25,0.55)"
+                            frame={{ width: tileW, height: 144 }} />
+                          <VStack alignment="leading" spacing={4} padding={14}
+                              frame={{ width: tileW, height: 144, alignment: "bottomLeading" }}>
+                            <Text font={11} foregroundStyle="#ffc3a5">
+                              {`${String(rowStart + i + 1).padStart(2, "0")} / COLLECTION`}
+                            </Text>
+                            <Spacer />
+                            <Text font="title3" foregroundStyle="white">
+                              {toSimplified(entry.id)}
+                            </Text>
+                            <Text font="footnote" foregroundStyle="rgba(255,255,255,0.85)">
+                              {`${entry.count.toLocaleString()} 部影片` +
+                                (entry.kids > 0 ? ` · ${entry.kids} 个片商／子标签` : "")}
+                            </Text>
+                          </VStack>
+                        </ZStack>
+                      </Pressable>)}
+                  </HStack>)}
+              </VStack>
+              <VStack alignment="leading" spacing={10}>
+                <Text font="headline">分类精选</Text>
+                <FlowLayout spacing={8}>
+                  {cat.main.map(entry =>
+                    <CatPill key={entry.id}
+                      label={`${toSimplified(entry.id)}精选`}
+                      onPick={() => openTag(entry.id, "likeCount")} />)}
+                </FlowLayout>
+              </VStack>
+              <VStack alignment="leading" spacing={10}>
+                <Text font="headline">题材 / 属性</Text>
+                <FlowLayout spacing={8}>
+                  {cat.genre.slice(0, 24).map(tag =>
+                    <CatPill key={tag.id} label={toSimplified(tag.id)}
+                      count={tag.count} onPick={() => openTag(tag.id)} />)}
+                </FlowLayout>
+              </VStack>
+              <VStack alignment="leading" spacing={10}>
+                <Text font="headline">按主分类找片商</Text>
+                <HStack spacing={8} padding={{ horizontal: 12, vertical: 8 }}
+                  background="rgba(120,120,128,0.12)" clipShape="capsule">
+                  <Image systemName="magnifyingglass" foregroundStyle="secondaryLabel" />
+                  <TextField title="查找" prompt="快速查找分类或片商，例如：糖心Vlog"
+                    value={query.value}
+                    onChanged={value => query.setValue(value)}
+                    onSubmit={() => hideKeyboard()} />
+                  {query.value
+                    ? <Button buttonStyle="plain" accessibilityLabel="清除"
+                        action={() => query.setValue("")}>
+                        <Image systemName="xmark.circle.fill"
+                          foregroundStyle="tertiaryLabel" />
+                      </Button>
+                    : null}
+                </HStack>
+                {cat.groups.map(group => {
+                  const matched = searching
+                    ? group.tags.filter(tag => matchesName(tag.id, query.value))
+                    : group.tags
+                  if (searching && !matched.length) return null
+                  const open = searching || expanded.value[group.parent]
+                  return <VStack key={group.parent} alignment="leading" spacing={10}>
+                    <Button buttonStyle="plain" action={() => {
+                      if (!searching) {
+                        expanded.setValue({
+                          ...expanded.value,
+                          [group.parent]: !expanded.value[group.parent],
+                        })
+                      }
+                    }}>
+                      <HStack spacing={8}
+                          frame={{ maxWidth: "infinity", alignment: "leading" }}>
+                        <Text font="subheadline">{toSimplified(group.parent)}</Text>
+                        <Spacer />
+                        <Text font="footnote" foregroundStyle="secondaryLabel">
+                          {`${group.tags.length} 个片商／子标签`}
+                        </Text>
+                        <Image
+                          systemName={open ? "chevron.down" : "chevron.right"}
+                          font={11} foregroundStyle="secondaryLabel" />
+                      </HStack>
+                    </Button>
+                    {open
+                      ? <FlowLayout spacing={8}>
+                          {matched.map(tag =>
+                            <CatPill key={tag.id} label={toSimplified(tag.id)}
+                              count={tag.count} onPick={() => openTag(tag.id)} />)}
+                        </FlowLayout>
+                      : null}
+                  </VStack>
+                })}
+                {searching && cat.groups.every(group =>
+                    !group.tags.some(tag => matchesName(tag.id, query.value)))
+                  ? <Text font="footnote" foregroundStyle="secondaryLabel">
+                      没有符合的片商。
+                    </Text>
+                  : null}
+              </VStack>
+            </>
+          : null}
       </LazyVStack>
     </ScrollView>
   </VStack>
@@ -1280,12 +1309,10 @@ const TABS = [
   { title: "搜索", icon: "magnifyingglass" },
 ]
 
-function TabShell({ index, active, notice, onSettings, onSearch }: {
+function TabShell({ index, active, onSettings }: {
   index: number
   active: boolean
-  notice: string
   onSettings: () => void
-  onSearch: () => void
 }) {
   const dismiss = Navigation.useDismiss()
   return <NavigationStack>
@@ -1302,7 +1329,7 @@ function TabShell({ index, active, notice, onSettings, onSearch }: {
         </Button>,
       }}>
       {index === 0
-        ? <HomePage active={active} onSearch={onSearch} />
+        ? <HomePage active={active} />
         : index === 1
           ? <VideoListPage initialOrder="createdAt" title="视频"
               active={active} embedded />
@@ -1310,32 +1337,21 @@ function TabShell({ index, active, notice, onSettings, onSearch }: {
             ? <SeriesListPage initialTag="" fresh={false} title="剧集"
                 active={active} embedded />
             : index === 3
-              ? <CategoryPage />
+              ? <CategoryPage active={active} />
               : <SearchPage active={active} />}
-      {notice
-        ? <Text font="caption" foregroundStyle="white"
-            padding={{ horizontal: 14, vertical: 8 }}
-            background="rgba(0,0,0,0.72)" clipShape="capsule"
-            offset={{ x: 0, y: -16 }}>{notice}</Text>
-        : null}
     </ZStack>
   </NavigationStack>
 }
 
 function RootView() {
   const selection = useObservable<number>(0)
-  const notice = useObservable("")
 
   async function openSettings() {
-    const choice = await Dialog.actionSheet({
+    await Dialog.alert({
       title: `设置 · 版本 ${VERSION}`,
-      actions: [{ label: "清理图片缓存", destructive: true }],
+      message: "图片每次直接拉取，不保存在本地。",
+      buttonLabel: "好",
     })
-    if (choice === 0) {
-      await clearImageCache()
-      notice.setValue("图片缓存已清理")
-      setTimeout(() => notice.setValue(""), 2500)
-    }
   }
 
   return <TabView selection={selection}>
@@ -1343,9 +1359,7 @@ function RootView() {
       <NativeTab key={tab.title} title={tab.title}
         systemImage={tab.icon} value={index}>
         <TabShell index={index} active={selection.value === index}
-          notice={notice.value}
-          onSettings={() => void openSettings()}
-          onSearch={() => selection.setValue(4)} />
+          onSettings={() => void openSettings()} />
       </NativeTab>)}
   </TabView>
 }
