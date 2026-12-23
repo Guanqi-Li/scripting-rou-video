@@ -1,6 +1,6 @@
 import {
   AVPlayerView, Button, FlowLayout, HStack, Image, LazyHStack, LazyVStack,
-  Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
+  Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
   ScrollView, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
   ZStack, useEffect, useObservable, useRef, useState,
 } from "scripting"
@@ -38,10 +38,6 @@ const runtime = globalThis as {
   Device?: { screen: { width: number } }
   // Dialog 是运行时全局，不从 scripting 导入（导入得到 undefined）。
   Dialog?: {
-    actionSheet(options: {
-      title: string
-      actions: { label: string; destructive?: boolean }[]
-    }): Promise<number | null>
     alert(options: {
       title: string; message: string; buttonLabel: string
     }): Promise<void>
@@ -276,27 +272,20 @@ function MenuPicker({ title, value, options, onPick }: {
   const current = options.find(option => option.value === value)?.label ?? ""
   // 标签和值字号统一 subheadline；给足最长选项 + 箭头的横向宽度，一行不折行。
   // 保持紧凑高度（v1.2.0 上下内边距 11 撑出大块空白，真机反馈太高），
-  // 只留小内边距扩大命中范围，不加背景/边框，不做胶囊。
-  // 不用原生 Menu：真机上视频栏的 Menu 标签完全点不到、点击穿透打开下面
-  // 视频卡（剧集栏同样的 Menu 却能点，v1.2.0 把区域做宽也无效），根因在
-  // Menu 标签命中。改普通 Button（整块标签 contentShape 可点）+ 点击弹原生
-  // actionSheet 选选项，四处统一，保证点得开且不穿透。
+  // 只留小内边距，不加背景/边框，不做胶囊。原生 Menu 小下拉框（用户不要
+  // v1.4.0 的底部 actionSheet）。label 与 Menu 本身都给显式高度和
+  // contentShape，确保整块标签命中——真机上视频栏排序字看得见却点不到、
+  // 点击漏到下面视频卡，能点范围与看见位置没对上。
   const longest = Math.max(...options.map(option => option.label.length), 2)
   const valueWidth = longest * 17 + 8
-  async function pick() {
-    try {
-      const choice = await runtime.Dialog?.actionSheet({
-        title,
-        actions: options.map(option => ({
-          label: option.value === value ? `✓ ${option.label}` : option.label,
-        })),
-      })
-      if (choice != null && options[choice]) onPick(options[choice].value)
-    } catch { /* 取消或弹窗失败都不改值 */ }
-  }
-  return <Button buttonStyle="plain" action={() => { void pick() }}>
+  return <Menu
+      frame={{ height: 32 }}
+      contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}
+      zIndex={1}
+      label={
     <HStack spacing={8}
         padding={{ horizontal: 8, vertical: 4 }}
+        frame={{ height: 32 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
       <Text font="subheadline" foregroundStyle="secondaryLabel">{title}</Text>
       <HStack spacing={4} frame={{ width: valueWidth + 18, alignment: "leading" }}>
@@ -306,7 +295,12 @@ function MenuPicker({ title, value, options, onPick }: {
           foregroundStyle="#007aff" />
       </HStack>
     </HStack>
-  </Button>
+  }>
+    {options.map(option =>
+      <Button key={option.value || "default"} title={option.label}
+        systemImage={option.value === value ? "checkmark" : undefined}
+        action={() => onPick(option.value)} />)}
+  </Menu>
 }
 
 // ---------- 分页列表（自动加载更多，失败可点按重试） ----------
@@ -363,12 +357,17 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
   const hasMore = items.value.length > 0 &&
     (total.value === 0 || items.value.length < total.value)
   // header（分类 chip + 排序/状态行）放在滚动区内随列表一起滚动
-  // （用户不要固定表头）；排序点不到的根因在 Menu 标签命中，已在
-  // MenuPicker 改 Button+actionSheet，不靠固定表头绕。
+  // （用户不要固定表头）。header 容器垫页面底色并抬到卡片层之上
+  // （视觉不变），避免排序行点击漏到下面卡片。
   return <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
     <LazyVStack alignment="leading" spacing={14}
       padding={{ top: 10, bottom: 40 }}>
-      {header as never}
+      {header
+        ? <VStack alignment="leading" spacing={0} background={BG} zIndex={1}
+            frame={{ maxWidth: "infinity", alignment: "leading" }}>
+            {header as never}
+          </VStack>
+        : null}
       <VStack alignment="leading" spacing={14} padding={{ horizontal: 12 }}>
         <StateView loading={loading.value} error={error.value}
           empty={!items.value.length} onRetry={() => void load(1)} />
@@ -874,8 +873,12 @@ function VideoListPage({ initialOrder, title, active = true, embedded = false }:
       options={[{ value: "", label: "全部" },
         ...TAXONOMY.map(tag => ({ value: tag, label: toSimplified(tag) }))]}
       value={chip.value} onPick={value => chip.setValue(value)} />
-    <HStack padding={{ horizontal: 12 }}>
-      <Spacer />
+    {/* 视觉不变（仍靠右、左右留白 12）：不用 Spacer 撑，整行显式占满
+        宽度和高度、垫底色并抬层，让能点范围与看见的排序位置对上。
+        真机上只有这一行点不到、点击漏进下面视频详情。 */}
+    <HStack padding={{ horizontal: 12 }} background={BG} zIndex={1}
+        frame={{ maxWidth: "infinity", height: 32, alignment: "trailing" }}
+        contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
       <MenuPicker title="排序" value={order.value} options={VIDEO_SORTS}
         onPick={value => order.setValue(value)} />
     </HStack>
