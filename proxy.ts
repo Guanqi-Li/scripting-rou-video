@@ -1,0 +1,115 @@
+// 本地播放代理：站点清单和分片都是 PNG 包裹，原生 AVPlayer 不能直连。
+// 起一个本地 HttpServer，请求时抓原站、解包 roUd chunk，再以标准 HLS/TS 返回。
+import { BASE, fetchBytes, unwrapPng } from "./core"
+
+type HttpRequestLike = { params: Record<string, string>; path: string }
+type ServerLike = {
+  port: number | null
+  state: string
+  registerAsyncHandler(
+    path: string,
+    handler: (req: HttpRequestLike) => Promise<unknown>,
+  ): void
+  start(options?: { port?: number; forceIPv4?: boolean }): string | null
+}
+const runtime = globalThis as {
+  HttpServer?: new () => ServerLike
+  HttpResponse?: {
+    raw(status: number, phrase: string, options?: {
+      headers?: Record<string, string>; body?: unknown
+    }): unknown
+    notFound(): unknown
+    internalServerError(): unknown
+  }
+  Data?: { fromUint8Array(bytes: Uint8Array): unknown }
+}
+
+type ManifestCache = { text: string; segments: string[]; at: number }
+const manifests = new Map<string, ManifestCache>()
+const MANIFEST_TTL = 10 * 60 * 1000
+
+async function loadManifest(videoId: string, force = false): Promise<ManifestCache> {
+  const cached = manifests.get(videoId)
+  if (!force && cached && Date.now() - cached.at < MANIFEST_TTL) return cached
+  const bytes = await fetchBytes(`${BASE}/api/hls/${videoId}`)
+  const plain = unwrapPng(bytes)
+  const text = new TextDecoder().decode(plain)
+  if (!text.startsWith("#EXTM3U")) throw new Error("播放清单格式不对")
+  const segments = text.split(/\r?\n/).filter(line => /^https?:\/\//.test(line.trim()))
+  if (!segments.length) throw new Error("播放清单没有分片")
+  const entry = { text, segments, at: Date.now() }
+  manifests.set(videoId, entry)
+  return entry
+}
+
+function rewrittenManifest(entry: ManifestCache): string {
+  let index = 0
+  return entry.text.split(/\r?\n/).map(line => {
+    if (/^https?:\/\//.test(line.trim())) return `${index++}.ts`
+    return line
+  }).join("\n")
+}
+
+async function loadSegment(videoId: string, index: number): Promise<Uint8Array> {
+  let entry = await loadManifest(videoId)
+  let url = entry.segments[index]
+  if (!url) throw new Error("分片不存在")
+  try {
+    return unwrapPng(await fetchBytes(url))
+  } catch {
+    // 分片地址带时效签名，过期就重拉清单再试一次
+    entry = await loadManifest(videoId, true)
+    url = entry.segments[index]
+    if (!url) throw new Error("分片不存在")
+    return unwrapPng(await fetchBytes(url))
+  }
+}
+
+let server: ServerLike | null = null
+let serverPort: number | null = null
+
+function ensureServer(): number {
+  if (server && serverPort) return serverPort
+  if (!runtime.HttpServer || !runtime.HttpResponse || !runtime.Data) {
+    throw new Error("本地播放代理不可用")
+  }
+  server = new runtime.HttpServer()
+  server.registerAsyncHandler("/hls/:id/:file", async req => {
+    const videoId = req.params.id ?? ""
+    const file = req.params.file ?? ""
+    try {
+      if (file === "index.m3u8") {
+        const entry = await loadManifest(videoId)
+        const body = runtime.Data!.fromUint8Array(
+          new TextEncoder().encode(rewrittenManifest(entry)))
+        return runtime.HttpResponse!.raw(200, "OK", {
+          headers: { "Content-Type": "application/vnd.apple.mpegurl" },
+          body,
+        })
+      }
+      const index = Number(file.replace(/\.ts$/, ""))
+      if (!Number.isInteger(index) || index < 0) return runtime.HttpResponse!.notFound()
+      const plain = await loadSegment(videoId, index)
+      return runtime.HttpResponse!.raw(200, "OK", {
+        headers: { "Content-Type": "video/mp2t" },
+        body: runtime.Data!.fromUint8Array(plain),
+      })
+    } catch {
+      return runtime.HttpResponse!.internalServerError()
+    }
+  })
+  const error = server.start({ port: 0, forceIPv4: true })
+  if (error || !server.port) {
+    server = null
+    throw new Error(error || "本地播放代理启动失败")
+  }
+  serverPort = server.port
+  return serverPort
+}
+
+/** 先验证清单能拿到，再把本地代理地址给 AVPlayer。拿不到抛错，界面显示拉不到播放地址。 */
+export async function prepareStream(videoId: string): Promise<string> {
+  await loadManifest(videoId)
+  const port = ensureServer()
+  return `http://127.0.0.1:${port}/hls/${videoId}/index.m3u8`
+}
