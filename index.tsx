@@ -1160,7 +1160,7 @@ function HomePage({ active }: { active: boolean }) {
                 : null}
             </HStack>
             <GridRows
-              items={section.items.slice(0, section.items[0]?.kind === "series" ? 6 : 6)}
+              items={section.items}
               cols={section.items[0]?.kind === "series" ? 3 : 2}
               onOpen={item => push.setValue(pushForItem(item))} />
           </VStack>)}
