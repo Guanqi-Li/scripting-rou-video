@@ -277,7 +277,9 @@ function MenuPicker({ title, value, options, onPick }: {
   // contentShape，确保整块标签命中——真机上视频栏排序字看得见却点不到、
   // 点击漏到下面视频卡，能点范围与看见位置没对上。
   const longest = Math.max(...options.map(option => option.label.length), 2)
-  const valueWidth = longest * 17 + 8
+  // 按 subheadline 实际字宽收紧（v1.1.0 的 *17+8 偏宽，剧集两个按钮
+  // 并排时间隔看着太宽，用户要求改回去）；4 字仍一行不折、箭头不挤。
+  const valueWidth = longest * 15 + 4
   return <Menu
       frame={{ height: 32 }}
       contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}
@@ -288,7 +290,7 @@ function MenuPicker({ title, value, options, onPick }: {
         frame={{ height: 32 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
       <Text font="subheadline" foregroundStyle="secondaryLabel">{title}</Text>
-      <HStack spacing={4} frame={{ width: valueWidth + 18, alignment: "leading" }}>
+      <HStack spacing={4} frame={{ width: valueWidth + 16, alignment: "leading" }}>
         <Text font="subheadline" lineLimit={1} foregroundStyle="#007aff"
           frame={{ width: valueWidth, alignment: "leading" }}>{current}</Text>
         <Image systemName="chevron.up.chevron.down" font={11}
@@ -873,12 +875,14 @@ function VideoListPage({ initialOrder, title, active = true, embedded = false }:
       options={[{ value: "", label: "全部" },
         ...TAXONOMY.map(tag => ({ value: tag, label: toSimplified(tag) }))]}
       value={chip.value} onPick={value => chip.setValue(value)} />
-    {/* 视觉不变（仍靠右、左右留白 12）：不用 Spacer 撑，整行显式占满
-        宽度和高度、垫底色并抬层，让能点范围与看见的排序位置对上。
+    {/* 排序靠右（Spacer 撑到右边，左右留白 12）。v1.5.0 用 frame
+        alignment trailing 真机结果靠左，改回 Spacer 结构；同时保留让它
+        能点的不可见修复：整行显式高度、垫底色、抬层、整行可命中。
         真机上只有这一行点不到、点击漏进下面视频详情。 */}
     <HStack padding={{ horizontal: 12 }} background={BG} zIndex={1}
-        frame={{ maxWidth: "infinity", height: 32, alignment: "trailing" }}
+        frame={{ height: 32 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
+      <Spacer />
       <MenuPicker title="排序" value={order.value} options={VIDEO_SORTS}
         onPick={value => order.setValue(value)} />
     </HStack>
@@ -971,7 +975,7 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
           label: toSimplified(entry.id) + (entry.count ? ` ${entry.count}` : ""),
         }))]}
       value={tag.value} onPick={value => tag.setValue(value)} />
-    <HStack spacing={24} padding={{ horizontal: 12 }}>
+    <HStack spacing={12} padding={{ horizontal: 12 }}>
       <Spacer />
       <MenuPicker title="排序" value={sort.value} options={SERIES_SORTS}
         onPick={value => sort.setValue(value)} />
