@@ -265,13 +265,13 @@ function MenuPicker({ title, value, options, onPick }: {
 }) {
   const current = options.find(option => option.value === value)?.label ?? ""
   // 标签和值字号统一 subheadline；给足最长选项 + 箭头的横向宽度，一行不折行。
-  // 整个「标签 + 值 + 箭头」都是 Menu 的可点区域，上下左右加不可见内边距
-  // 扩大命中范围（不加背景/边框，不做胶囊），空白内边距也响应点击。
+  // 保持紧凑高度（v1.2.0 上下内边距 11 撑出大块空白，真机反馈太高），
+  // 只留小内边距扩大命中范围，不加背景/边框，不做胶囊。
   const longest = Math.max(...options.map(option => option.label.length), 2)
   const valueWidth = longest * 17 + 8
   return <Menu label={
     <HStack spacing={8}
-        padding={{ horizontal: 8, vertical: 11 }}
+        padding={{ horizontal: 8, vertical: 4 }}
         contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
       <Text font="subheadline" foregroundStyle="secondaryLabel">{title}</Text>
       <HStack spacing={4} frame={{ width: valueWidth + 18, alignment: "leading" }}>
@@ -342,10 +342,19 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
 
   const hasMore = items.value.length > 0 &&
     (total.value === 0 || items.value.length < total.value)
-  return <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+  // header（分类 chip + 排序/状态行）固定在滚动列表上方，不进 LazyVStack：
+  // v1.2.0 真机上视频栏排序点击穿透打开了下面视频卡片，两层分离后不重叠。
+  return <VStack spacing={0} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+      background={BG}>
+    {header
+      ? <VStack alignment="leading" spacing={0} background={BG}
+          padding={{ top: 6, bottom: 6 }}>
+          {header as never}
+        </VStack>
+      : null}
+    <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
     <LazyVStack alignment="leading" spacing={14}
-      padding={{ top: 10, bottom: 40 }}>
-      {header as never}
+      padding={{ top: 8, bottom: 40 }}>
       <VStack alignment="leading" spacing={14} padding={{ horizontal: 12 }}>
         <StateView loading={loading.value} error={error.value}
           empty={!items.value.length} onRetry={() => void load(1)} />
@@ -379,7 +388,8 @@ function PagedList({ active, resetKey, cols, header, fetchPage, onOpen }: {
             : null}
       </VStack>
     </LazyVStack>
-  </ScrollView>
+    </ScrollView>
+  </VStack>
 }
 
 // ---------- 推入页面 ----------
@@ -419,120 +429,145 @@ function destination(push: { value: Push | null; setValue: (v: Push | null) => v
 }
 
 // ---------- 播放器（本地代理 + 原生 AVPlayer，不自动播放） ----------
+// v1.3.0 重构（真机结论）：进全屏时内联视图会触发 onDisappear，v1.2.0 的
+// onDisappear+600ms 释放被误触发，导致全屏重新拉地址从头播、最小化按钮失效。
+// 现在完全不用 onDisappear：进/退全屏不插手，同一播放器进全屏；真正离开
+// 详情靠组件卸载暂停；退出只暂停不释放，模块级缓存单个播放器，重新点进
+// 同一个视频复用缓存、保留进度、不重新拉地址；换视频/切选集/跳相关视频时
+// 新 PlayerBlock 准备前释放旧缓存，旧的不在后台出声。
+type AVPlayerInstance = InstanceType<NonNullable<typeof runtime.AVPlayer>>
+type CachedPlayer = {
+  videoId: string
+  player: AVPlayerInstance
+  owner: object | null   // 当前挂载使用它的 PlayerBlock；卸载后置空
+}
+let cachedPlayer: CachedPlayer | null = null
+let prepareSeq = 0       // 让过期异步准备失效，避免覆盖更新的播放器
+
+function releaseCachedPlayer() {
+  const cached = cachedPlayer
+  cachedPlayer = null
+  if (!cached) return
+  try { cached.player.onError = undefined } catch { /* ignore */ }
+  try { cached.player.pause() } catch { /* ignore */ }
+  try { cached.player.stop() } catch { /* ignore */ }
+  try { cached.player.dispose() } catch { /* ignore */ }
+  releaseStream()
+}
+
+/** 拿到 videoId 的播放器：命中缓存直接复用（暂停态、保留进度、不拉地址），
+ *  否则释放旧缓存后重新准备。被更新的准备取代时返回 null。 */
+async function acquirePlayer(
+  videoId: string, owner: object, isMounted: () => boolean,
+): Promise<AVPlayerInstance | null> {
+  const cached = cachedPlayer
+  if (cached && cached.videoId === videoId &&
+      (cached.owner === null || cached.owner === owner)) {
+    cached.owner = owner
+    try { cached.player.pause() } catch { /* ignore */ }
+    return cached.player
+  }
+  // 换了视频，或同一视频还被栈里另一个详情占着：释放旧的再准备新的。
+  releaseCachedPlayer()
+  const seq = ++prepareSeq
+  const stream = await prepareStream(videoId)
+  if (seq !== prepareSeq) { releaseStream(); return null }
+  if (!runtime.AVPlayer) { releaseStream(); throw new Error("no player") }
+  try {
+    const audio = (globalThis as { SharedAudioSession?: {
+      setCategory(c: string, o: string[]): Promise<void>
+      setActive(a: boolean): Promise<void>
+    } }).SharedAudioSession
+    await audio?.setCategory("playback", [])
+    await audio?.setActive(true)
+  } catch { /* ignore */ }
+  if (seq !== prepareSeq) { releaseStream(); return null }
+  const av = new runtime.AVPlayer()
+  if (!av.setSource(stream)) {
+    try { av.dispose() } catch { /* ignore */ }
+    releaseStream()
+    throw new Error("bad stream")
+  }
+  // 准备期间用户已返回：播放器照样进缓存（暂停态），下次点进同一视频复用。
+  cachedPlayer = { videoId, player: av, owner: isMounted() ? owner : null }
+  return av
+}
+
 function PlayerBlock({ videoId }: { videoId: string }) {
   const pipStatus = useObservable()
-  const [player, setPlayer] = useState<InstanceType<NonNullable<typeof runtime.AVPlayer>> | null>(null)
+  const [player, setPlayer] = useState<AVPlayerInstance | null>(null)
   const [status, setStatus] = useState("正在准备播放…")
-  const playerRef = useRef<InstanceType<NonNullable<typeof runtime.AVPlayer>> | null>(null)
-  const acquiredRef = useRef(false)   // 是否占着一份本地代理引用
-  const generationRef = useRef(0)     // 防止过期异步准备覆盖新状态
-  const visibleRef = useRef(true)
-  const wasPlayingRef = useRef(false)
-  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const startedRef = useRef(false)
-
-  // 强制停播并释放：暂停、停止、销毁播放器，归还代理引用（最后一个使用者关代理）。
-  function stopPlayback(updateUi: boolean) {
-    generationRef.current += 1
-    const av = playerRef.current
-    playerRef.current = null
-    if (av) {
-      try { av.pause() } catch { /* ignore */ }
-      try { av.stop() } catch { /* ignore */ }
-      try { av.dispose() } catch { /* ignore */ }
-    }
-    if (acquiredRef.current) {
-      acquiredRef.current = false
-      releaseStream()
-    }
-    if (updateUi) {
-      setPlayer(null)
-      setStatus("正在准备播放…")
-    }
-  }
+  const ownerRef = useRef<object>({})
+  const playerRef = useRef<AVPlayerInstance | null>(null)
+  const mountedRef = useRef(false)
+  const preparingRef = useRef(false)
+  const failedRef = useRef(false)
+  const generationRef = useRef(0)
 
   async function start() {
+    if (preparingRef.current) return
+    preparingRef.current = true
+    failedRef.current = false
     const generation = ++generationRef.current
     setStatus("正在准备播放…")
-    let acquired = false
     try {
-      const stream = await prepareStream(videoId)
-      acquired = true
-      if (generation !== generationRef.current) { releaseStream(); return }
-      if (!runtime.AVPlayer) {
-        releaseStream()
-        setStatus("拉不到播放地址")
-        return
-      }
-      try {
-        const audio = (globalThis as { SharedAudioSession?: {
-          setCategory(c: string, o: string[]): Promise<void>
-          setActive(a: boolean): Promise<void>
-        } }).SharedAudioSession
-        await audio?.setCategory("playback", [])
-        await audio?.setActive(true)
-      } catch { /* ignore */ }
-      if (generation !== generationRef.current) { releaseStream(); return }
-      const av = new runtime.AVPlayer()
+      const av = await acquirePlayer(
+        videoId, ownerRef.current, () => mountedRef.current)
+      if (!av) return   // 被更新的准备取代，那边会接管界面
       av.onError = () => {
-        if (generation === generationRef.current) setStatus("播放失败，点按选集重试")
+        if (generation === generationRef.current && mountedRef.current) {
+          setStatus("播放失败，点按选集重试")
+        }
       }
-      if (!av.setSource(stream)) {
-        try { av.dispose() } catch { /* ignore */ }
-        releaseStream()
-        setStatus("拉不到播放地址")
-        return
-      }
-      acquiredRef.current = true
       playerRef.current = av
-      setStatus("")
-      setPlayer(av)
+      if (mountedRef.current && generation === generationRef.current) {
+        setStatus("")
+        setPlayer(av)
+      }
     } catch {
-      if (acquired) releaseStream()
-      if (generation === generationRef.current) setStatus("拉不到播放地址")
+      failedRef.current = true
+      if (mountedRef.current && generation === generationRef.current) {
+        setStatus("拉不到播放地址")
+      }
+    } finally {
+      preparingRef.current = false
     }
   }
 
   useEffect(() => {
-    startedRef.current = true
+    mountedRef.current = true
     void start()
     return () => {
-      // 组件卸载（返回上一页、选集切换换 key）立即停播释放，不等宽限。
-      if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
-      stopPlayback(false)
+      // 真正离开详情（右滑返回完成、点返回、选集切换换 key）才卸载：
+      // 只暂停断声，播放器留在缓存里供重新点进同一视频复用。
+      // 滑一半取消返回不卸载，继续播；进全屏不走这里的释放路径。
+      mountedRef.current = false
+      generationRef.current += 1
+      const av = playerRef.current
+      if (av && cachedPlayer?.player === av) {
+        try { av.pause() } catch { /* ignore */ }
+        if (cachedPlayer.owner === ownerRef.current) cachedPlayer.owner = null
+      }
+      // 缓存已被新视频换掉时 av 已释放，不再触碰。
     }
   }, [videoId])
 
-  // 离开详情页（右滑返回、点返回、推入相关视频新详情）时 onDisappear：
-  // 先立刻暂停断声，再给 600ms 宽限——取消右滑返回会 onAppear 取消清理并恢复播放；
-  // 真正离开则宽限后释放播放器和代理。进全屏是模态呈现，视图不离开层级，
-  // 预期不触发 onDisappear；万一触发，宽限内退出全屏也会恢复（真机需验）。
-  function handleDisappear() {
-    visibleRef.current = false
-    const av = playerRef.current
-    wasPlayingRef.current = !!av && (av.rate ?? 0) > 0
-    try { av?.pause() } catch { /* ignore */ }
-    if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
-    stopTimerRef.current = setTimeout(() => {
-      if (!visibleRef.current) stopPlayback(true)
-    }, 600)
-  }
-
+  // 重新出现时只处理一种情况：跳相关视频后返回，缓存已被新视频占用、
+  // 本页播放器已被释放，需要重新准备。缓存仍是本页播放器时（退出全屏、
+  // 取消右滑）什么都不做，不暂停、不重拉、进度不动。
   function handleAppear() {
-    visibleRef.current = true
-    if (stopTimerRef.current) {
-      clearTimeout(stopTimerRef.current)
-      stopTimerRef.current = null
+    if (preparingRef.current || failedRef.current) return
+    const av = playerRef.current
+    if (av && cachedPlayer?.player === av && cachedPlayer.videoId === videoId) {
+      cachedPlayer.owner = ownerRef.current
+      return
     }
-    if (playerRef.current) {
-      if (wasPlayingRef.current) {
-        wasPlayingRef.current = false
-        try { playerRef.current.play() } catch { /* ignore */ }
-      }
-    } else if (startedRef.current) {
-      // 从相关视频返回时旧播放器已被释放，重新准备（暂停状态，不自动播放）。
+    if (av) {
+      playerRef.current = null
+      setPlayer(null)
       void start()
     }
+    // av 为空说明首帧准备还没完成，useEffect 里的 start 会接管。
   }
 
   const width = screenWidth() - 24
@@ -540,8 +575,7 @@ function PlayerBlock({ videoId }: { videoId: string }) {
   return <ZStack frame={{ width, height }}
     background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
     clipShape={{ type: "rect", cornerRadius: 10 }}
-    onAppear={handleAppear}
-    onDisappear={handleDisappear}>
+    onAppear={handleAppear}>
     {player
       ? <AVPlayerView player={player} pipStatus={pipStatus}
           renderingMode="controller" showsPlaybackControls
@@ -805,7 +839,7 @@ function VideoListPage({ initialOrder, title, active = true, embedded = false }:
   const push = useObservable<Push | null>(null)
   const chip = useObservable("")
   const order = useObservable(initialOrder || "createdAt")
-  const header = <VStack alignment="leading" spacing={12}>
+  const header = <VStack alignment="leading" spacing={7}>
     <ChipsRow
       options={[{ value: "", label: "全部" },
         ...TAXONOMY.map(tag => ({ value: tag, label: toSimplified(tag) }))]}
@@ -843,7 +877,7 @@ function CategoryListPage({ initialTag, initialOrder = "createdAt" }: {
   const tag = useObservable(initialTag)
   const order = useObservable(initialOrder)
   const siblings = useObservable<{ id: string; count: string }[]>([])
-  const header = <VStack alignment="leading" spacing={12}>
+  const header = <VStack alignment="leading" spacing={7}>
     <ChipsRow
       options={TAXONOMY.map(entry => ({ value: entry, label: toSimplified(entry) }))}
       value={tag.value} onPick={value => tag.setValue(value)} />
@@ -896,7 +930,7 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
     { id: "熟女", count: "" }, { id: "大男主", count: "" }, { id: "亂倫", count: "" },
     { id: "後宮", count: "" }, { id: "綠帽", count: "" },
   ])
-  const header = <VStack alignment="leading" spacing={12}>
+  const header = <VStack alignment="leading" spacing={7}>
     <ChipsRow
       options={[{ value: "", label: "全部" },
         ...tags.value.map(entry => ({
@@ -941,62 +975,49 @@ function WatchingCarousel({ items, onOpen }: {
   items: Item[]; onOpen: (item: Item) => void
 }) {
   const count = items.length
-  // 首尾各放一张克隆卡实现循环：扩展序列 [末张, ...真卡, 首张]，
-  // 初始停在第一张真卡（扩展索引 1）。scrollPosition 直接绑 Observable
-  // 跟踪当前卡（v1.1.0 的 onScrollTargetVisibilityChange 真机没生效），
-  // 指示点按真实索引亮；滑到克隆卡停稳后无动画跳回对应真卡。
-  const extPos = useObservable(1)
-  const jumpTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 不循环（用户明确不要）：真实卡数左右 paging 滑动，到头停住。
+  // scrollPosition 绑当前卡索引；文档要求 scrollTargetLayout 直接子节点
+  // 用 key 标 id，v1.2.0 的 key 挂在自定义 Pressable 组件上没映射到原生
+  // 视图，索引变空、指示点全空白。现在直接子节点是原生 VStack 并挂
+  // key={index}；索引再做钳制并保留上次有效值，任何情况不全灭。
+  const pos = useObservable(0)
+  const lastIndex = useRef(0)
   const width = screenWidth() - 24
   const height = Math.round(width * 9 / 16)
-  const extended = count > 1 ? [items[count - 1], ...items, items[0]] : items
-  const realIndex = count > 1
-    ? ((extPos.value - 1) % count + count) % count
+  const raw = pos.value
+  if (typeof raw === "number" && Number.isFinite(raw) && count > 0) {
+    lastIndex.current = Math.min(Math.max(Math.round(raw), 0), count - 1)
+  }
+  const realIndex = count > 0
+    ? Math.min(Math.max(lastIndex.current, 0), count - 1)
     : 0
-
-  useEffect(() => {
-    if (count <= 1) return
-    if (extPos.value !== 0 && extPos.value !== count + 1) return
-    if (jumpTimer.current) clearTimeout(jumpTimer.current)
-    const cloneAt = extPos.value
-    jumpTimer.current = setTimeout(() => {
-      // 仍停在克隆卡才跳回；用户已滑回真卡则不打扰。
-      if (extPos.value === cloneAt) {
-        extPos.setValue(cloneAt === 0 ? count : 1)
-      }
-    }, 350)
-  }, [extPos.value, count])
 
   return <VStack alignment="leading" spacing={10}>
     <Text font="headline" padding={{ horizontal: 12 }}>大家正在看</Text>
     <ScrollView axes="horizontal" scrollIndicator="never"
         scrollTargetBehavior="paging"
-        scrollPosition={extPos}>
+        scrollPosition={pos}>
       <LazyHStack spacing={0} scrollTargetLayout>
-        {extended.map((item, extIndex) => {
-          const index = count > 1
-            ? ((extIndex - 1) % count + count) % count
-            : extIndex
-          return <Pressable key={extIndex} action={() => onOpen(item)}>
-            <VStack alignment="center" spacing={0}
-                frame={{ width: screenWidth() }}>
-            <VStack alignment="leading" spacing={6} frame={{ width }}>
-              <ZStack alignment="topLeading" frame={{ width, height }}>
-                <RemoteImage url={item.cover} width={width} height={height} />
-                <Text font="title3" foregroundStyle="white"
-                  padding={{ horizontal: 8, vertical: 2 }}
-                  background={ACCENT}
-                  clipShape={{ type: "rect", cornerRadius: 6 }}
-                  offset={{ x: 8, y: 8 }}>{String(index + 1)}</Text>
-              </ZStack>
-              <Text font="subheadline" lineLimit={1}
-                frame={{ width, alignment: "leading" }}>{item.title}</Text>
-              <Text font={11} foregroundStyle="secondaryLabel"
-                frame={{ width, alignment: "leading" }}>{item.meta}</Text>
-            </VStack>
-            </VStack>
-          </Pressable>
-        })}
+        {items.map((item, index) =>
+          <VStack key={index} alignment="center" spacing={0}
+              frame={{ width: screenWidth() }}>
+            <Pressable action={() => onOpen(item)}>
+              <VStack alignment="leading" spacing={6} frame={{ width }}>
+                <ZStack alignment="topLeading" frame={{ width, height }}>
+                  <RemoteImage url={item.cover} width={width} height={height} />
+                  <Text font="title3" foregroundStyle="white"
+                    padding={{ horizontal: 8, vertical: 2 }}
+                    background={ACCENT}
+                    clipShape={{ type: "rect", cornerRadius: 6 }}
+                    offset={{ x: 8, y: 8 }}>{String(index + 1)}</Text>
+                </ZStack>
+                <Text font="subheadline" lineLimit={1}
+                  frame={{ width, alignment: "leading" }}>{item.title}</Text>
+                <Text font={11} foregroundStyle="secondaryLabel"
+                  frame={{ width, alignment: "leading" }}>{item.meta}</Text>
+              </VStack>
+            </Pressable>
+          </VStack>)}
       </LazyHStack>
     </ScrollView>
     <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "center" }}>
@@ -1154,7 +1175,7 @@ function CategoryPage({ active }: { active: boolean }) {
       navigationDestination={destination(push)}>
     <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
         scrollDismissesKeyboard="interactively">
-      <LazyVStack alignment="leading" spacing={20}
+      <LazyVStack alignment="leading" spacing={16}
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
         <VStack alignment="leading" spacing={4}>
           <Text font="title2">探索分类</Text>
@@ -1219,7 +1240,7 @@ function CategoryPage({ active }: { active: boolean }) {
                       count={tag.count} onPick={() => openTag(tag.id)} />)}
                 </FlowLayout>
               </VStack>
-              <VStack alignment="leading" spacing={10}>
+              <VStack alignment="leading" spacing={8}>
                 <Text font="headline">按主分类找片商</Text>
                 <HStack spacing={8} padding={{ horizontal: 12, vertical: 8 }}
                   background="rgba(120,120,128,0.12)" clipShape="capsule">
@@ -1242,7 +1263,7 @@ function CategoryPage({ active }: { active: boolean }) {
                     : group.tags
                   if (searching && !matched.length) return null
                   const open = searching || expanded.value[group.parent]
-                  return <VStack key={group.parent} alignment="leading" spacing={6}>
+                  return <VStack key={group.parent} alignment="leading" spacing={4}>
                     <Button buttonStyle="plain" action={() => {
                       if (!searching) {
                         animateChange(() => {
@@ -1254,7 +1275,7 @@ function CategoryPage({ active }: { active: boolean }) {
                       }
                     }}>
                       <HStack spacing={8}
-                          padding={{ vertical: 14, horizontal: 4 }}
+                          padding={{ vertical: 8, horizontal: 4 }}
                           frame={{ maxWidth: "infinity", alignment: "leading" }}
                           contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
                         <Text font="subheadline">{toSimplified(group.parent)}</Text>
@@ -1382,7 +1403,7 @@ function SearchPage({ active }: { active: boolean }) {
           active
           resetKey={`search-${submitted.value}-${tab.value}-${filter.value}-${sort.value}`}
           cols={tab.value === "series" ? 3 : 2}
-          header={<VStack alignment="leading" spacing={12}>
+          header={<VStack alignment="leading" spacing={7}>
             <VStack padding={{ horizontal: 12 }}>
               <Picker value={tab.value} onChanged={value => tab.setValue(value)}
                   pickerStyle="segmented" title="类型">
