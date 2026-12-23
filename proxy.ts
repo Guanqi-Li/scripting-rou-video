@@ -11,6 +11,7 @@ type ServerLike = {
     handler: (req: HttpRequestLike) => Promise<unknown>,
   ): void
   start(options?: { port?: number; forceIPv4?: boolean }): string | null
+  stop(): void
 }
 const runtime = globalThis as {
   HttpServer?: new () => ServerLike
@@ -107,9 +108,25 @@ function ensureServer(): number {
   return serverPort
 }
 
-/** 先验证清单能拿到，再把本地代理地址给 AVPlayer。拿不到抛错，界面显示拉不到播放地址。 */
+// 代理引用计数：详情页推入相关视频时新旧两个播放器会短暂共存，
+// 旧的离开不能把新的代理关掉；最后一个使用者归还时才停服务器。
+let streamUsers = 0
+
+/** 先验证清单能拿到，再把本地代理地址给 AVPlayer。拿不到抛错，界面显示拉不到播放地址。
+ *  成功即占一份代理引用，离开详情页必须 releaseStream 归还。 */
 export async function prepareStream(videoId: string): Promise<string> {
   await loadManifest(videoId)
   const port = ensureServer()
+  streamUsers += 1
   return `http://127.0.0.1:${port}/hls/${videoId}/index.m3u8`
+}
+
+/** 归还一份代理引用；没有使用者时停掉本地服务器并清清单缓存。 */
+export function releaseStream(): void {
+  streamUsers = Math.max(0, streamUsers - 1)
+  if (streamUsers > 0) return
+  try { server?.stop() } catch { /* ignore */ }
+  server = null
+  serverPort = null
+  manifests.clear()
 }

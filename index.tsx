@@ -9,18 +9,30 @@ import {
   parseSearchCounts, parseSearchHome, parseSeriesDetail, parseSeriesTags,
   parseSiblings, parseTotal, parseVideoDetail, toSimplified,
 } from "./core"
-import { prepareStream } from "./proxy"
+import { prepareStream, releaseStream } from "./proxy"
 
 type Anim = unknown
+type Trans = unknown
 const runtime = globalThis as {
-  Animation?: { easeOut(duration?: number): Anim }
-  withAnimation?: (animation: Anim, body: () => void) => Promise<void>
+  Animation?: {
+    easeOut(duration?: number): Anim
+    smooth(options?: { duration?: number; extraBounce?: number }): Anim
+  }
+  Transition?: {
+    opacity(): Trans
+    offset(position?: { x: number; y: number }): Trans
+  }
+  withAnimation?: {
+    (body: () => void): Promise<void>
+    (animation: Anim, body: () => void): Promise<void>
+  }
   AVPlayer?: new () => {
     setSource(url: string): boolean
     play(): void
     pause(): void
     stop(): void
     dispose(): void
+    rate?: number
     onError?: (message: string) => void
   }
   Device?: { screen: { width: number } }
@@ -28,10 +40,29 @@ const runtime = globalThis as {
 const easeOut = (duration: number): Anim | undefined => {
   try { return runtime.Animation?.easeOut(duration) } catch { return undefined }
 }
+const smoothAnim = (): Anim | undefined => {
+  try { return runtime.Animation?.smooth({ duration: 0.35 }) } catch { return undefined }
+}
+// 展开/收起走系统动画：状态变更包进 withAnimation，内容带淡入+上移过渡。
+function animateChange(body: () => void) {
+  const anim = smoothAnim()
+  try {
+    if (runtime.withAnimation && anim) void runtime.withAnimation(anim, body)
+    else if (runtime.withAnimation) void runtime.withAnimation(body)
+    else body()
+  } catch { body() }
+}
+function expandTransition(): Trans | undefined {
+  try {
+    const t = runtime.Transition
+    if (!t) return undefined
+    const fade = t.opacity() as { combined?: (other: Trans) => Trans }
+    return fade.combined ? fade.combined(t.offset({ x: 0, y: -8 })) : fade
+  } catch { return undefined }
+}
 const screenWidth = () => runtime.Device?.screen.width ?? 390
 const ACCENT = "#e11d48"
 const BG = "#ffffff"
-const VERSION = "1.1.0"
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : "加载失败，检查网络后重试"
 
@@ -233,25 +264,29 @@ function MenuPicker({ title, value, options, onPick }: {
   onPick: (value: string) => void
 }) {
   const current = options.find(option => option.value === value)?.label ?? ""
-  // 给足最长选项文字 + 箭头的横向宽度，一行显示不折行；字号与标签统一 footnote。
+  // 标签和值字号统一 subheadline；给足最长选项 + 箭头的横向宽度，一行不折行。
+  // 整个「标签 + 值 + 箭头」都是 Menu 的可点区域，上下左右加不可见内边距
+  // 扩大命中范围（不加背景/边框，不做胶囊），空白内边距也响应点击。
   const longest = Math.max(...options.map(option => option.label.length), 2)
-  const valueWidth = longest * 14 + 6
-  return <HStack spacing={10}>
-    <Text font="footnote" foregroundStyle="secondaryLabel">{title}</Text>
-    <Menu label={
+  const valueWidth = longest * 17 + 8
+  return <Menu label={
+    <HStack spacing={8}
+        padding={{ horizontal: 8, vertical: 11 }}
+        contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
+      <Text font="subheadline" foregroundStyle="secondaryLabel">{title}</Text>
       <HStack spacing={4} frame={{ width: valueWidth + 18, alignment: "leading" }}>
-        <Text font="footnote" lineLimit={1} foregroundStyle="#007aff"
+        <Text font="subheadline" lineLimit={1} foregroundStyle="#007aff"
           frame={{ width: valueWidth, alignment: "leading" }}>{current}</Text>
-        <Image systemName="chevron.up.chevron.down" font={10}
+        <Image systemName="chevron.up.chevron.down" font={11}
           foregroundStyle="#007aff" />
       </HStack>
-    }>
-      {options.map(option =>
-        <Button key={option.value || "default"} title={option.label}
-          systemImage={option.value === value ? "checkmark" : undefined}
-          action={() => onPick(option.value)} />)}
-    </Menu>
-  </HStack>
+    </HStack>
+  }>
+    {options.map(option =>
+      <Button key={option.value || "default"} title={option.label}
+        systemImage={option.value === value ? "checkmark" : undefined}
+        action={() => onPick(option.value)} />)}
+  </Menu>
 }
 
 // ---------- 分页列表（自动加载更多，失败可点按重试） ----------
@@ -388,43 +423,125 @@ function PlayerBlock({ videoId }: { videoId: string }) {
   const pipStatus = useObservable()
   const [player, setPlayer] = useState<InstanceType<NonNullable<typeof runtime.AVPlayer>> | null>(null)
   const [status, setStatus] = useState("正在准备播放…")
-  useEffect(() => {
-    let alive = true
-    let av: InstanceType<NonNullable<typeof runtime.AVPlayer>> | null = null
-    void (async () => {
-      try {
-        const stream = await prepareStream(videoId)
-        if (!alive) return
-        if (!runtime.AVPlayer) { setStatus("拉不到播放地址"); return }
-        try {
-          const audio = (globalThis as { SharedAudioSession?: {
-            setCategory(c: string, o: string[]): Promise<void>
-            setActive(a: boolean): Promise<void>
-          } }).SharedAudioSession
-          await audio?.setCategory("playback", [])
-          await audio?.setActive(true)
-        } catch { /* ignore */ }
-        if (!alive) return
-        av = new runtime.AVPlayer()
-        av.onError = () => { if (alive) setStatus("播放失败，点按选集重试") }
-        if (!av.setSource(stream)) { setStatus("拉不到播放地址"); return }
-        setStatus("")
-        setPlayer(av)
-      } catch {
-        if (alive) setStatus("拉不到播放地址")
-      }
-    })()
-    return () => {
-      alive = false
+  const playerRef = useRef<InstanceType<NonNullable<typeof runtime.AVPlayer>> | null>(null)
+  const acquiredRef = useRef(false)   // 是否占着一份本地代理引用
+  const generationRef = useRef(0)     // 防止过期异步准备覆盖新状态
+  const visibleRef = useRef(true)
+  const wasPlayingRef = useRef(false)
+  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const startedRef = useRef(false)
+
+  // 强制停播并释放：暂停、停止、销毁播放器，归还代理引用（最后一个使用者关代理）。
+  function stopPlayback(updateUi: boolean) {
+    generationRef.current += 1
+    const av = playerRef.current
+    playerRef.current = null
+    if (av) {
+      try { av.pause() } catch { /* ignore */ }
+      try { av.stop() } catch { /* ignore */ }
+      try { av.dispose() } catch { /* ignore */ }
+    }
+    if (acquiredRef.current) {
+      acquiredRef.current = false
+      releaseStream()
+    }
+    if (updateUi) {
       setPlayer(null)
-      try { av?.stop(); av?.dispose() } catch { /* ignore */ }
+      setStatus("正在准备播放…")
+    }
+  }
+
+  async function start() {
+    const generation = ++generationRef.current
+    setStatus("正在准备播放…")
+    let acquired = false
+    try {
+      const stream = await prepareStream(videoId)
+      acquired = true
+      if (generation !== generationRef.current) { releaseStream(); return }
+      if (!runtime.AVPlayer) {
+        releaseStream()
+        setStatus("拉不到播放地址")
+        return
+      }
+      try {
+        const audio = (globalThis as { SharedAudioSession?: {
+          setCategory(c: string, o: string[]): Promise<void>
+          setActive(a: boolean): Promise<void>
+        } }).SharedAudioSession
+        await audio?.setCategory("playback", [])
+        await audio?.setActive(true)
+      } catch { /* ignore */ }
+      if (generation !== generationRef.current) { releaseStream(); return }
+      const av = new runtime.AVPlayer()
+      av.onError = () => {
+        if (generation === generationRef.current) setStatus("播放失败，点按选集重试")
+      }
+      if (!av.setSource(stream)) {
+        try { av.dispose() } catch { /* ignore */ }
+        releaseStream()
+        setStatus("拉不到播放地址")
+        return
+      }
+      acquiredRef.current = true
+      playerRef.current = av
+      setStatus("")
+      setPlayer(av)
+    } catch {
+      if (acquired) releaseStream()
+      if (generation === generationRef.current) setStatus("拉不到播放地址")
+    }
+  }
+
+  useEffect(() => {
+    startedRef.current = true
+    void start()
+    return () => {
+      // 组件卸载（返回上一页、选集切换换 key）立即停播释放，不等宽限。
+      if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+      stopPlayback(false)
     }
   }, [videoId])
+
+  // 离开详情页（右滑返回、点返回、推入相关视频新详情）时 onDisappear：
+  // 先立刻暂停断声，再给 600ms 宽限——取消右滑返回会 onAppear 取消清理并恢复播放；
+  // 真正离开则宽限后释放播放器和代理。进全屏是模态呈现，视图不离开层级，
+  // 预期不触发 onDisappear；万一触发，宽限内退出全屏也会恢复（真机需验）。
+  function handleDisappear() {
+    visibleRef.current = false
+    const av = playerRef.current
+    wasPlayingRef.current = !!av && (av.rate ?? 0) > 0
+    try { av?.pause() } catch { /* ignore */ }
+    if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+    stopTimerRef.current = setTimeout(() => {
+      if (!visibleRef.current) stopPlayback(true)
+    }, 600)
+  }
+
+  function handleAppear() {
+    visibleRef.current = true
+    if (stopTimerRef.current) {
+      clearTimeout(stopTimerRef.current)
+      stopTimerRef.current = null
+    }
+    if (playerRef.current) {
+      if (wasPlayingRef.current) {
+        wasPlayingRef.current = false
+        try { playerRef.current.play() } catch { /* ignore */ }
+      }
+    } else if (startedRef.current) {
+      // 从相关视频返回时旧播放器已被释放，重新准备（暂停状态，不自动播放）。
+      void start()
+    }
+  }
+
   const width = screenWidth() - 24
   const height = Math.round(width * 9 / 16)
   return <ZStack frame={{ width, height }}
     background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
-    clipShape={{ type: "rect", cornerRadius: 10 }}>
+    clipShape={{ type: "rect", cornerRadius: 10 }}
+    onAppear={handleAppear}
+    onDisappear={handleDisappear}>
     {player
       ? <AVPlayerView player={player} pipStatus={pipStatus}
           renderingMode="controller" showsPlaybackControls
@@ -688,7 +805,7 @@ function VideoListPage({ initialOrder, title, active = true, embedded = false }:
   const push = useObservable<Push | null>(null)
   const chip = useObservable("")
   const order = useObservable(initialOrder || "createdAt")
-  const header = <VStack alignment="leading" spacing={8}>
+  const header = <VStack alignment="leading" spacing={12}>
     <ChipsRow
       options={[{ value: "", label: "全部" },
         ...TAXONOMY.map(tag => ({ value: tag, label: toSimplified(tag) }))]}
@@ -726,7 +843,7 @@ function CategoryListPage({ initialTag, initialOrder = "createdAt" }: {
   const tag = useObservable(initialTag)
   const order = useObservable(initialOrder)
   const siblings = useObservable<{ id: string; count: string }[]>([])
-  const header = <VStack alignment="leading" spacing={8}>
+  const header = <VStack alignment="leading" spacing={12}>
     <ChipsRow
       options={TAXONOMY.map(entry => ({ value: entry, label: toSimplified(entry) }))}
       value={tag.value} onPick={value => tag.setValue(value)} />
@@ -779,7 +896,7 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
     { id: "熟女", count: "" }, { id: "大男主", count: "" }, { id: "亂倫", count: "" },
     { id: "後宮", count: "" }, { id: "綠帽", count: "" },
   ])
-  const header = <VStack alignment="leading" spacing={8}>
+  const header = <VStack alignment="leading" spacing={12}>
     <ChipsRow
       options={[{ value: "", label: "全部" },
         ...tags.value.map(entry => ({
@@ -823,22 +940,44 @@ function SeriesListPage({ initialTag, fresh, title, active = true, embedded = fa
 function WatchingCarousel({ items, onOpen }: {
   items: Item[]; onOpen: (item: Item) => void
 }) {
-  const page = useObservable(0)
+  const count = items.length
+  // 首尾各放一张克隆卡实现循环：扩展序列 [末张, ...真卡, 首张]，
+  // 初始停在第一张真卡（扩展索引 1）。scrollPosition 直接绑 Observable
+  // 跟踪当前卡（v1.1.0 的 onScrollTargetVisibilityChange 真机没生效），
+  // 指示点按真实索引亮；滑到克隆卡停稳后无动画跳回对应真卡。
+  const extPos = useObservable(1)
+  const jumpTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const width = screenWidth() - 24
   const height = Math.round(width * 9 / 16)
+  const extended = count > 1 ? [items[count - 1], ...items, items[0]] : items
+  const realIndex = count > 1
+    ? ((extPos.value - 1) % count + count) % count
+    : 0
+
+  useEffect(() => {
+    if (count <= 1) return
+    if (extPos.value !== 0 && extPos.value !== count + 1) return
+    if (jumpTimer.current) clearTimeout(jumpTimer.current)
+    const cloneAt = extPos.value
+    jumpTimer.current = setTimeout(() => {
+      // 仍停在克隆卡才跳回；用户已滑回真卡则不打扰。
+      if (extPos.value === cloneAt) {
+        extPos.setValue(cloneAt === 0 ? count : 1)
+      }
+    }, 350)
+  }, [extPos.value, count])
+
   return <VStack alignment="leading" spacing={10}>
     <Text font="headline" padding={{ horizontal: 12 }}>大家正在看</Text>
     <ScrollView axes="horizontal" scrollIndicator="never"
         scrollTargetBehavior="paging"
-        onScrollTargetVisibilityChange={{
-          idType: "number", threshold: 0.6,
-          onChanged: (ids: number[]) => {
-            if (ids.length) page.setValue(ids[0])
-          },
-        }}>
+        scrollPosition={extPos}>
       <LazyHStack spacing={0} scrollTargetLayout>
-        {items.map((item, index) =>
-          <Pressable key={index} action={() => onOpen(item)}>
+        {extended.map((item, extIndex) => {
+          const index = count > 1
+            ? ((extIndex - 1) % count + count) % count
+            : extIndex
+          return <Pressable key={extIndex} action={() => onOpen(item)}>
             <VStack alignment="center" spacing={0}
                 frame={{ width: screenWidth() }}>
             <VStack alignment="leading" spacing={6} frame={{ width }}>
@@ -856,15 +995,17 @@ function WatchingCarousel({ items, onOpen }: {
                 frame={{ width, alignment: "leading" }}>{item.meta}</Text>
             </VStack>
             </VStack>
-          </Pressable>)}
+          </Pressable>
+        })}
       </LazyHStack>
     </ScrollView>
     <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "center" }}>
       {items.map((item, index) =>
         <Rectangle key={item.id}
-          fill={index === page.value ? ACCENT : "rgba(120,120,128,0.35)"}
-          frame={{ width: index === page.value ? 16 : 6, height: 6 }}
-          clipShape="capsule" />)}
+          fill={index === realIndex ? ACCENT : "rgba(120,120,128,0.35)"}
+          frame={{ width: index === realIndex ? 16 : 6, height: 6 }}
+          clipShape="capsule"
+          animation={{ animation: easeOut(0.2), value: realIndex }} />)}
     </HStack>
   </VStack>
 }
@@ -1101,29 +1242,35 @@ function CategoryPage({ active }: { active: boolean }) {
                     : group.tags
                   if (searching && !matched.length) return null
                   const open = searching || expanded.value[group.parent]
-                  return <VStack key={group.parent} alignment="leading" spacing={10}>
+                  return <VStack key={group.parent} alignment="leading" spacing={6}>
                     <Button buttonStyle="plain" action={() => {
                       if (!searching) {
-                        expanded.setValue({
-                          ...expanded.value,
-                          [group.parent]: !expanded.value[group.parent],
+                        animateChange(() => {
+                          expanded.setValue({
+                            ...expanded.value,
+                            [group.parent]: !expanded.value[group.parent],
+                          })
                         })
                       }
                     }}>
                       <HStack spacing={8}
-                          frame={{ maxWidth: "infinity", alignment: "leading" }}>
+                          padding={{ vertical: 14, horizontal: 4 }}
+                          frame={{ maxWidth: "infinity", alignment: "leading" }}
+                          contentShape={{ kind: "interaction", shape: { type: "rect", cornerRadius: 8 } }}>
                         <Text font="subheadline">{toSimplified(group.parent)}</Text>
                         <Spacer />
                         <Text font="footnote" foregroundStyle="secondaryLabel">
                           {`${group.tags.length} 个片商／子标签`}
                         </Text>
                         <Image
-                          systemName={open ? "chevron.down" : "chevron.right"}
-                          font={11} foregroundStyle="secondaryLabel" />
+                          systemName="chevron.right"
+                          font={12} foregroundStyle="secondaryLabel"
+                          rotationEffect={open ? 90 : 0}
+                          animation={{ animation: smoothAnim(), value: open }} />
                       </HStack>
                     </Button>
                     {open
-                      ? <FlowLayout spacing={8}>
+                      ? <FlowLayout spacing={8} transition={expandTransition()}>
                           {matched.map(tag =>
                             <CatPill key={tag.id} label={toSimplified(tag.id)}
                               count={tag.count} onPick={() => openTag(tag.id)} />)}
@@ -1235,7 +1382,7 @@ function SearchPage({ active }: { active: boolean }) {
           active
           resetKey={`search-${submitted.value}-${tab.value}-${filter.value}-${sort.value}`}
           cols={tab.value === "series" ? 3 : 2}
-          header={<VStack alignment="leading" spacing={8}>
+          header={<VStack alignment="leading" spacing={12}>
             <VStack padding={{ horizontal: 12 }}>
               <Picker value={tab.value} onChanged={value => tab.setValue(value)}
                   pickerStyle="segmented" title="类型">
@@ -1309,10 +1456,9 @@ const TABS = [
   { title: "搜索", icon: "magnifyingglass" },
 ]
 
-function TabShell({ index, active, onSettings }: {
+function TabShell({ index, active }: {
   index: number
   active: boolean
-  onSettings: () => void
 }) {
   const dismiss = Navigation.useDismiss()
   return <NavigationStack>
@@ -1323,10 +1469,6 @@ function TabShell({ index, active, onSettings }: {
       navigationBarTitleDisplayMode="inline"
       toolbar={{
         cancellationAction: <Button title="退出" action={() => dismiss()} />,
-        primaryAction: <Button accessibilityLabel="设置" buttonStyle="plain"
-          action={onSettings}>
-          <Image systemName="gearshape" />
-        </Button>,
       }}>
       {index === 0
         ? <HomePage active={active} />
@@ -1345,21 +1487,11 @@ function TabShell({ index, active, onSettings }: {
 
 function RootView() {
   const selection = useObservable<number>(0)
-
-  async function openSettings() {
-    await Dialog.alert({
-      title: `设置 · 版本 ${VERSION}`,
-      message: "图片每次直接拉取，不保存在本地。",
-      buttonLabel: "好",
-    })
-  }
-
   return <TabView selection={selection}>
     {TABS.map((tab, index) =>
       <NativeTab key={tab.title} title={tab.title}
         systemImage={tab.icon} value={index}>
-        <TabShell index={index} active={selection.value === index}
-          onSettings={() => void openSettings()} />
+        <TabShell index={index} active={selection.value === index} />
       </NativeTab>)}
   </TabView>
 }
