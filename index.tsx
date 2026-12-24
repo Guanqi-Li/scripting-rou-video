@@ -1150,8 +1150,8 @@ function ProgressRow({ session, compact, showNext }: {
   </HStack>
 }
 
-/** 画面上的手势层：单击显隐控件；全屏另有双击播放/暂停、长按 2 倍速。
- *  单击延迟判定，避免双击时先闪两次控件显隐。 */
+/** 画面上的手势层：小窗和全屏一样，单击显隐控件、双击播放/暂停；
+ *  全屏另有长按 2 倍速。单击延迟判定，避免双击时先闪两次控件显隐。 */
 function GestureLayer({ session, fullscreen, onIdleTap }: {
   session: PlayerSession; fullscreen?: boolean; onIdleTap?: () => void
 }) {
@@ -1166,16 +1166,6 @@ function GestureLayer({ session, fullscreen, onIdleTap }: {
     }
     if (session.phase === "idle" || session.phase === "failed") {
       onIdleTap?.()
-      return
-    }
-    if (!fullscreen) {
-      // 小窗单击画面就播放/暂停并显示控件，不用双击。
-      if (session.phase === "ready") {
-        session.togglePlay()
-        session.showControls()
-      } else {
-        session.toggleControls()
-      }
       return
     }
     const now = Date.now()
@@ -1260,6 +1250,54 @@ function CenterOverlay({ session, onPlay, fullscreen }: {
     </Button>
   }
   return null
+}
+
+/** 全屏选集面板：横屏右侧窄栏，竖屏底部半屏。点集数切集关闭，
+ *  当前集高亮；关闭靠点空白处或右上角叉（遮罩在调用处）。 */
+function EpisodePanel({ session, portrait, onClose }: {
+  session: PlayerSession; portrait?: boolean; onClose: () => void
+}) {
+  const screen = runtime.Device?.screen
+  const longEdge = screen ? Math.max(screen.width, screen.height) : 844
+  const cellWidth = portrait
+    ? Math.floor((portraitWidth() - 32 - 24) / 4)
+    : 66
+  return <VStack alignment="leading" spacing={10}
+      frame={portrait
+        ? { maxWidth: "infinity", height: Math.round(longEdge * 0.52) }
+        : { width: 330, maxHeight: "infinity" }}
+      padding={{ top: 18, leading: 16, trailing: 16, bottom: portrait ? 30 : 18 }}
+      background="rgba(18,18,20,0.94)">
+    <HStack frame={{ maxWidth: "infinity" }}>
+      <Text font="headline" foregroundStyle="white">选集</Text>
+      <Spacer />
+      <PlayerIconButton icon="xmark" size={16} action={onClose} />
+    </HStack>
+    <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+      <LazyVStack alignment="leading" spacing={8}>
+        {Array.from(
+          { length: Math.ceil(session.episodes.length / 4) },
+          (_, row) =>
+            <HStack key={row} spacing={8}>
+              {session.episodes.slice(row * 4, row * 4 + 4).map(ep =>
+                <Button key={ep.id} buttonStyle="plain" action={() => {
+                  onClose()
+                  session.playEpisode(ep.id)
+                }}>
+                  <Text font="footnote"
+                    foregroundStyle={ep.id === session.videoId
+                      ? "white" : "rgba(255,255,255,0.85)"}
+                    frame={{ width: cellWidth, height: 40 }}
+                    background={ep.id === session.videoId
+                      ? ACCENT : "rgba(255,255,255,0.14)"}
+                    clipShape={{ type: "rect", cornerRadius: 8 }}>
+                    {`第${ep.no}集`}
+                  </Text>
+                </Button>)}
+            </HStack>)}
+      </LazyVStack>
+    </ScrollView>
+  </VStack>
 }
 
 function FullscreenPlayer({ session }: { session: PlayerSession }) {
@@ -1364,7 +1402,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
     {session.controls
       ? <VStack spacing={0}
           frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
-          <HStack spacing={4} padding={{ horizontal: 16, top: 14, bottom: 8 }}
+          <HStack spacing={4} padding={{ horizontal: 16, top: orientationPortrait ? 58 : 14, bottom: 8 }}
               frame={{ maxWidth: "infinity", alignment: "leading" }}>
             <PlayerIconButton icon="chevron.down" size={20} hitSize={64}
               action={() => dismiss()} />
@@ -1394,7 +1432,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
               action={() => session.seekBy(15)} />
           </HStack>
           <Spacer />
-          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: 14 }}>
+          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: orientationPortrait ? 30 : 14 }}>
             <ProgressRow session={session} showNext />
             <HStack spacing={6} frame={{ maxWidth: "infinity" }}>
               <Spacer />
@@ -1440,45 +1478,22 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
           <Rectangle fill="rgba(0,0,0,0.001)"
             frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
             onTapGesture={() => setPanel(false)} />
-          <HStack spacing={0}
-          frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "trailing" }}>
-          <Spacer />
-          <VStack alignment="leading" spacing={10}
-              frame={{ width: 330, maxHeight: "infinity" }}
-              padding={{ top: 18, leading: 16, trailing: 16, bottom: 18 }}
-              background="rgba(18,18,20,0.94)">
-            <HStack frame={{ maxWidth: "infinity" }}>
-              <Text font="headline" foregroundStyle="white">选集</Text>
-              <Spacer />
-              <PlayerIconButton icon="xmark" size={16}
-                action={() => setPanel(false)} />
-            </HStack>
-            <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
-              <LazyVStack alignment="leading" spacing={8}>
-                {Array.from(
-                  { length: Math.ceil(session.episodes.length / 4) },
-                  (_, row) =>
-                    <HStack key={row} spacing={8}>
-                      {session.episodes.slice(row * 4, row * 4 + 4).map(ep =>
-                        <Button key={ep.id} buttonStyle="plain" action={() => {
-                          setPanel(false)
-                          session.playEpisode(ep.id)
-                        }}>
-                          <Text font="footnote"
-                            foregroundStyle={ep.id === session.videoId
-                              ? "white" : "rgba(255,255,255,0.85)"}
-                            frame={{ width: 66, height: 40 }}
-                            background={ep.id === session.videoId
-                              ? ACCENT : "rgba(255,255,255,0.14)"}
-                            clipShape={{ type: "rect", cornerRadius: 8 }}>
-                            {`第${ep.no}集`}
-                          </Text>
-                        </Button>)}
-                    </HStack>)}
-              </LazyVStack>
-            </ScrollView>
-          </VStack>
-          </HStack>
+          {orientationPortrait
+            // 竖屏：选集从下往上推出，宽度铺满、约半屏高，
+            // 不从右侧推（会把可看区域压得太小）。
+            ? <VStack spacing={0}
+                frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "bottom" }}>
+                <Spacer />
+                <EpisodePanel session={session} portrait
+                  onClose={() => setPanel(false)} />
+              </VStack>
+            // 横屏：从右侧推出，只占小部分屏幕（li 认可，保持现状）。
+            : <HStack spacing={0}
+                frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "trailing" }}>
+                <Spacer />
+                <EpisodePanel session={session}
+                  onClose={() => setPanel(false)} />
+              </HStack>}
         </ZStack>
       : null}
   </ZStack>
