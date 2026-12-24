@@ -1,7 +1,7 @@
 import {
   AVPlayerView, Button, FlowLayout, HStack, Image, LazyHStack, LazyVStack,
   Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
-  ScrollView, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
+  ScrollView, Slider, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
   ZStack, useEffect, useObservable, useRef, useState,
 } from "scripting"
 import {
@@ -32,10 +32,20 @@ const runtime = globalThis as {
     pause(): void
     stop(): void
     dispose(): void
-    rate?: number
+    rate: number
+    currentTime: number
+    duration: number
+    timeControlStatus?: string
+    onReadyToPlay?: () => void
+    onEnded?: () => void
+    onTimeControlStatusChanged?: (status: string) => void
     onError?: (message: string) => void
   }
-  Device?: { screen: { width: number } }
+  Device?: {
+    screen: { width: number; height: number }
+    supportedInterfaceOrientations: string[]
+    userConfiguredInterfaceOrientations: string[]
+  }
   // Dialog 是运行时全局，不从 scripting 导入（导入得到 undefined）。
   Dialog?: {
     alert(options: {
@@ -452,25 +462,24 @@ function destination(push: { value: Push | null; setValue: (v: Push | null) => v
   }
 }
 
-// ---------- 播放器（本地代理 + 原生 AVPlayer，不自动播放） ----------
-// v1.3.0 重构（真机结论）：进全屏时内联视图会触发 onDisappear，v1.2.0 的
-// onDisappear+600ms 释放被误触发，导致全屏重新拉地址从头播、最小化按钮失效。
-// 现在完全不用 onDisappear：进/退全屏不插手，同一播放器进全屏；真正离开
-// 详情靠 destination() 的 pop 信号暂停（卸载清理真机没触发，详情被导航
-// 保留）；退出只暂停不释放，模块级缓存单个播放器，重新点进
-// 同一个视频复用缓存、保留进度、不重新拉地址；换视频/切选集/跳相关视频时
-// 新 PlayerBlock 准备前释放旧缓存，旧的不在后台出声。
+// ---------- 手搓播放器（v2.0.0） ----------
+// 画面用 AVPlayerView layer 模式（只有画面、没有系统控件），控件全部手搓
+// 叠在画面上。打开详情不拉流：封面 + 播放按钮，点播放才走 proxy 解包链
+// 拉流并在内嵌播放器里播。全屏是 Navigation.present 的横屏 modal，和
+// 内嵌共用同一个 AVPlayer 实例（PlayerSession 持有），进出全屏不重拉、
+// 进度接着。绝不在 onDisappear 暂停/释放（全屏触发 disappear，v1.2.0
+// 的坑）；退出详情靠 destination() 的 pop 信号暂停，缓存保留进度，
+// 再进同一视频不重拉、点播放接着播；换视频/切集才释放旧的。
 type AVPlayerInstance = InstanceType<NonNullable<typeof runtime.AVPlayer>>
 type CachedPlayer = {
   videoId: string
   player: AVPlayerInstance
-  owner: object | null   // 当前挂载使用它的 PlayerBlock；卸载后置空
+  owner: object | null   // 当前使用它的 PlayerSession；离开详情后置空
 }
 let cachedPlayer: CachedPlayer | null = null
-let prepareSeq = 0       // 让过期异步准备失效，避免覆盖更新的播放器
 
 /** 只暂停缓存播放器，不释放：保留进度，重新点进同一视频不重拉地址。
- *  由 destination() 的 pop 信号调用（见上）。 */
+ *  由 destination() 的 pop 信号调用。 */
 function pauseCachedPlayer() {
   try { cachedPlayer?.player.pause() } catch { /* ignore */ }
 }
@@ -480,144 +489,788 @@ function releaseCachedPlayer() {
   cachedPlayer = null
   if (!cached) return
   try { cached.player.onError = undefined } catch { /* ignore */ }
+  try { cached.player.onEnded = undefined } catch { /* ignore */ }
+  try { cached.player.onReadyToPlay = undefined } catch { /* ignore */ }
+  try { cached.player.onTimeControlStatusChanged = undefined } catch { /* ignore */ }
   try { cached.player.pause() } catch { /* ignore */ }
   try { cached.player.stop() } catch { /* ignore */ }
   try { cached.player.dispose() } catch { /* ignore */ }
   releaseStream()
 }
 
-/** 拿到 videoId 的播放器：命中缓存直接复用（暂停态、保留进度、不拉地址），
- *  否则释放旧缓存后重新准备。被更新的准备取代时返回 null。 */
-async function acquirePlayer(
-  videoId: string, owner: object, isMounted: () => boolean,
-): Promise<AVPlayerInstance | null> {
-  const cached = cachedPlayer
-  if (cached && cached.videoId === videoId &&
-      (cached.owner === null || cached.owner === owner)) {
-    cached.owner = owner
-    try { cached.player.pause() } catch { /* ignore */ }
-    return cached.player
-  }
-  // 换了视频，或同一视频还被栈里另一个详情占着：释放旧的再准备新的。
-  releaseCachedPlayer()
-  const seq = ++prepareSeq
-  const stream = await prepareStream(videoId)
-  if (seq !== prepareSeq) { releaseStream(); return null }
-  if (!runtime.AVPlayer) { releaseStream(); throw new Error("no player") }
-  try {
-    const audio = (globalThis as { SharedAudioSession?: {
-      setCategory(c: string, o: string[]): Promise<void>
-      setActive(a: boolean): Promise<void>
-    } }).SharedAudioSession
-    await audio?.setCategory("playback", [])
-    await audio?.setActive(true)
-  } catch { /* ignore */ }
-  if (seq !== prepareSeq) { releaseStream(); return null }
-  const av = new runtime.AVPlayer()
-  if (!av.setSource(stream)) {
-    try { av.dispose() } catch { /* ignore */ }
-    releaseStream()
-    throw new Error("bad stream")
-  }
-  // 准备期间用户已返回：播放器照样进缓存（暂停态），下次点进同一视频复用。
-  cachedPlayer = { videoId, player: av, owner: isMounted() ? owner : null }
-  return av
+type Episode = { id: string; no: number; label: string }
+type PlayerPhase = "idle" | "loading" | "ready" | "failed"
+
+const fmtTime = (seconds: number) => {
+  if (!Number.isFinite(seconds) || seconds < 0) seconds = 0
+  const total = Math.floor(seconds)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m)
+  return `${h > 0 ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`
 }
 
-function PlayerBlock({ videoId }: { videoId: string }) {
-  const pipStatus = useObservable()
-  const [player, setPlayer] = useState<AVPlayerInstance | null>(null)
-  const [status, setStatus] = useState("正在准备播放…")
-  const ownerRef = useRef<object>({})
-  const playerRef = useRef<AVPlayerInstance | null>(null)
-  const mountedRef = useRef(false)
-  const preparingRef = useRef(false)
-  const failedRef = useRef(false)
-  const generationRef = useRef(0)
+/** 一个详情页一个会话：内嵌与全屏共用，状态变更通知两个界面重绘。 */
+class PlayerSession {
+  owner: object = {}
+  videoId = ""
+  title = ""
+  episodes: Episode[] = []
+  onEpisodeChange: ((id: string) => void) | null = null
+  player: AVPlayerInstance | null = null
+  phase: PlayerPhase = "idle"
+  playing = false
+  buffering = false
+  ended = false
+  error = ""
+  current = 0
+  duration = 0
+  scrubbing = false
+  scrubValue = 0
+  controls = true
+  speed2 = false
+  inFullscreen = false
+  private gen = 0
+  private wantPlay = false
+  private mounted = false
+  private listeners = new Set<() => void>()
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private hideTimer: ReturnType<typeof setTimeout> | null = null
 
-  async function start() {
-    if (preparingRef.current) return
-    preparingRef.current = true
-    failedRef.current = false
-    const generation = ++generationRef.current
-    setStatus("正在准备播放…")
-    try {
-      const av = await acquirePlayer(
-        videoId, ownerRef.current, () => mountedRef.current)
-      if (!av) return   // 被更新的准备取代，那边会接管界面
-      av.onError = () => {
-        if (generation === generationRef.current && mountedRef.current) {
-          setStatus("播放失败，点按选集重试")
-        }
-      }
-      playerRef.current = av
-      if (mountedRef.current && generation === generationRef.current) {
-        setStatus("")
-        setPlayer(av)
-      }
-    } catch {
-      failedRef.current = true
-      if (mountedRef.current && generation === generationRef.current) {
-        setStatus("拉不到播放地址")
-      }
-    } finally {
-      preparingRef.current = false
-    }
+  subscribe(fn: () => void) {
+    this.listeners.add(fn)
+    return () => { this.listeners.delete(fn) }
+  }
+  notify() { this.listeners.forEach(fn => { try { fn() } catch { /* ignore */ } }) }
+
+  get episodeIndex() {
+    return this.episodes.findIndex(ep => ep.id === this.videoId)
+  }
+  get currentEpisode() {
+    const index = this.episodeIndex
+    return index >= 0 ? this.episodes[index] : null
   }
 
-  useEffect(() => {
-    mountedRef.current = true
-    void start()
-    return () => {
-      // 真正离开详情（右滑返回完成、点返回、选集切换换 key）才卸载：
-      // 只暂停断声，播放器留在缓存里供重新点进同一视频复用。
-      // 滑一半取消返回不卸载，继续播；进全屏不走这里的释放路径。
-      mountedRef.current = false
-      generationRef.current += 1
-      const av = playerRef.current
-      if (av && cachedPlayer?.player === av) {
-        try { av.pause() } catch { /* ignore */ }
-        if (cachedPlayer.owner === ownerRef.current) cachedPlayer.owner = null
-      }
-      // 缓存已被新视频换掉时 av 已释放，不再触碰。
+  /** 详情页挂载：缓存里正是这个视频就接管（暂停态、保留进度、不拉流），
+   *  否则停在封面 + 播放按钮，什么都不拉。 */
+  attach(videoId: string) {
+    this.mounted = true
+    if (this.videoId !== videoId) {
+      // 选集在详情页里切换时 videoId 先变：已在拉/已就绪的不重置。
+      if (this.phase === "idle" || this.phase === "failed") this.videoId = videoId
     }
-  }, [videoId])
+    const cached = cachedPlayer
+    if (cached && cached.videoId === this.videoId &&
+        (cached.owner === null || cached.owner === this.owner)) {
+      cached.owner = this.owner
+      if (this.player !== cached.player) {
+        this.player = cached.player
+        this.phase = "ready"
+        this.ended = false
+        this.error = ""
+        this.playing = false
+        this.attachCallbacks(cached.player)
+        this.readTimes()
+      }
+      this.startPoll()
+    } else if (this.player && cachedPlayer?.player !== this.player) {
+      // 缓存已被相关视频占用、本页播放器已释放：回到封面，点播放重拉。
+      this.player = null
+      this.phase = "idle"
+      this.playing = false
+      this.current = 0
+      this.duration = 0
+    }
+    this.notify()
+  }
 
-  // 重新出现时只处理一种情况：跳相关视频后返回，缓存已被新视频占用、
-  // 本页播放器已被释放，需要重新准备。缓存仍是本页播放器时（退出全屏、
-  // 取消右滑）什么都不做，不暂停、不重拉、进度不动。
-  function handleAppear() {
-    if (preparingRef.current || failedRef.current) return
-    const av = playerRef.current
-    if (av && cachedPlayer?.player === av && cachedPlayer.videoId === videoId) {
-      cachedPlayer.owner = ownerRef.current
+  /** 离开详情：只暂停断声，播放器留缓存供再进同一视频复用。 */
+  detach() {
+    this.mounted = false
+    this.wantPlay = false
+    this.stopPoll()
+    this.clearHideTimer()
+    if (this.player && cachedPlayer?.player === this.player) {
+      try { this.player.pause() } catch { /* ignore */ }
+      if (cachedPlayer.owner === this.owner) cachedPlayer.owner = null
+    }
+    this.playing = false
+    this.speed2 = false
+  }
+
+  /** 点内嵌播放按钮：已就绪就接着播（播完则从头），否则拉流后播。 */
+  pressPlay(videoId: string) {
+    if (this.phase === "ready" && this.player && this.videoId === videoId &&
+        cachedPlayer?.player === this.player) {
+      if (this.ended) this.seekTo(0)
+      this.resume()
       return
     }
-    if (av) {
-      playerRef.current = null
-      setPlayer(null)
-      void start()
-    }
-    // av 为空说明首帧准备还没完成，useEffect 里的 start 会接管。
+    void this.load(videoId, false)
   }
 
+  /** 重新拉取：停掉当前、绕过清单缓存强制重拉当前视频/集、从头播。
+   *  拉取中也能点，gen 让旧请求回来时直接作废，不盖新状态。 */
+  refetch() {
+    if (!this.videoId) return
+    void this.load(this.videoId, true)
+  }
+
+  playEpisode(id: string) {
+    if (id === this.videoId &&
+        (this.phase === "ready" || this.phase === "loading")) return
+    this.onEpisodeChange?.(id)
+    void this.load(id, false)
+  }
+
+  stepEpisode(delta: number) {
+    const index = this.episodeIndex
+    const next = this.episodes[index + delta]
+    if (next) this.playEpisode(next.id)
+  }
+
+  async load(videoId: string, force: boolean) {
+    const gen = ++this.gen
+    this.videoId = videoId
+    this.phase = "loading"
+    this.playing = false
+    this.buffering = false
+    this.ended = false
+    this.error = ""
+    this.wantPlay = true
+    this.controls = true
+    this.notify()
+    const cached = cachedPlayer
+    if (!force && cached && cached.videoId === videoId &&
+        (cached.owner === null || cached.owner === this.owner)) {
+      cached.owner = this.owner
+      this.player = cached.player
+      this.phase = "ready"
+      this.attachCallbacks(cached.player)
+      this.readTimes()
+      this.startPoll()
+      this.resume()
+      this.notify()
+      return
+    }
+    releaseCachedPlayer()
+    this.player = null
+    let stream: string
+    try {
+      stream = await prepareStream(videoId, force)
+    } catch {
+      if (gen === this.gen) {
+        this.phase = "failed"
+        this.notify()
+      }
+      return
+    }
+    if (gen !== this.gen) { releaseStream(); return }
+    if (!runtime.AVPlayer) {
+      releaseStream()
+      this.phase = "failed"
+      this.notify()
+      return
+    }
+    try {
+      const audio = (globalThis as { SharedAudioSession?: {
+        setCategory(c: string, o: string[]): Promise<void>
+        setActive(a: boolean): Promise<void>
+      } }).SharedAudioSession
+      await audio?.setCategory("playback", [])
+      await audio?.setActive(true)
+    } catch { /* ignore */ }
+    if (gen !== this.gen) { releaseStream(); return }
+    const av = new runtime.AVPlayer()
+    if (!av.setSource(stream)) {
+      try { av.dispose() } catch { /* ignore */ }
+      releaseStream()
+      if (gen === this.gen) {
+        this.phase = "failed"
+        this.notify()
+      }
+      return
+    }
+    cachedPlayer = {
+      videoId, player: av, owner: this.mounted ? this.owner : null,
+    }
+    this.player = av
+    this.phase = "ready"
+    this.current = 0
+    this.duration = 0
+    this.attachCallbacks(av)
+    this.startPoll()
+    if (this.wantPlay && this.mounted) this.resume()
+    this.notify()
+  }
+
+  private attachCallbacks(av: AVPlayerInstance) {
+    av.onReadyToPlay = () => {
+      if (this.player !== av) return
+      this.readTimes()
+      if (this.wantPlay && this.mounted && !this.playing) this.resume()
+      this.notify()
+    }
+    av.onTimeControlStatusChanged = (status: string) => {
+      if (this.player !== av) return
+      this.playing = status === "playing" ||
+        status === "waitingToPlayAtSpecifiedRate"
+      this.buffering = status === "waitingToPlayAtSpecifiedRate"
+      if (status === "playing") this.error = ""
+      this.notify()
+    }
+    av.onEnded = () => {
+      if (this.player !== av) return
+      this.playing = false
+      this.buffering = false
+      const next = this.episodes[this.episodeIndex + 1]
+      if (next) {
+        this.playEpisode(next.id)   // 播完自动下一集
+        return
+      }
+      this.ended = true
+      this.controls = true
+      this.clearHideTimer()
+      this.notify()
+    }
+    av.onError = () => {
+      if (this.player !== av) return
+      if (this.current <= 0 && !this.playing) {
+        this.phase = "failed"
+      } else {
+        this.error = "播放卡住了，可点重新拉取"
+        this.controls = true
+      }
+      this.notify()
+    }
+  }
+
+  resume() {
+    if (!this.player) return
+    this.wantPlay = true
+    this.ended = false
+    try { this.player.rate = this.speed2 ? 2 : 1 } catch { /* ignore */ }
+    try { this.player.play() } catch { /* ignore */ }
+    this.playing = true
+    this.scheduleHide()
+    this.notify()
+  }
+
+  pause() {
+    this.wantPlay = false
+    try { this.player?.pause() } catch { /* ignore */ }
+    this.playing = false
+    this.buffering = false
+    this.controls = true
+    this.clearHideTimer()
+    this.notify()
+  }
+
+  togglePlay() {
+    if (this.phase !== "ready" || !this.player) return
+    if (this.playing) this.pause()
+    else {
+      if (this.ended) this.seekTo(0)
+      this.resume()
+    }
+  }
+
+  seekTo(seconds: number) {
+    if (!this.player) return
+    const max = this.duration > 0 ? this.duration : seconds
+    const target = Math.min(Math.max(0, seconds), max)
+    try { this.player.currentTime = target } catch { /* ignore */ }
+    this.current = target
+    if (target < max) this.ended = false
+    this.notify()
+  }
+
+  seekBy(delta: number) {
+    this.seekTo((this.scrubbing ? this.scrubValue : this.current) + delta)
+    this.showControls()
+  }
+
+  setSpeed2(on: boolean) {
+    if (on && !this.playing) return   // 暂停时长按不误播
+    this.speed2 = on
+    try { if (this.player) this.player.rate = on ? 2 : 1 } catch { /* ignore */ }
+    this.notify()
+  }
+
+  showControls() {
+    this.controls = true
+    this.scheduleHide()
+    this.notify()
+  }
+
+  toggleControls() {
+    this.controls = !this.controls
+    if (this.controls) this.scheduleHide()
+    else this.clearHideTimer()
+    this.notify()
+  }
+
+  private scheduleHide() {
+    this.clearHideTimer()
+    if (!this.playing) return
+    this.hideTimer = setTimeout(() => {
+      this.controls = false
+      this.notify()
+    }, 3000)
+  }
+  private clearHideTimer() {
+    if (this.hideTimer) clearTimeout(this.hideTimer)
+    this.hideTimer = null
+  }
+
+  private readTimes() {
+    if (!this.player) return
+    try {
+      const duration = this.player.duration
+      if (Number.isFinite(duration) && duration > 0) this.duration = duration
+      const current = this.player.currentTime
+      if (Number.isFinite(current) && current >= 0) {
+        this.current = current
+        if (!this.scrubbing) this.scrubValue = current
+      }
+    } catch { /* ignore */ }
+  }
+
+  private startPoll() {
+    if (this.pollTimer) return
+    this.pollTimer = setInterval(() => {
+      if (!this.player || cachedPlayer?.player !== this.player) return
+      const beforeCurrent = Math.floor(this.current)
+      const beforeDuration = Math.floor(this.duration)
+      const beforePlaying = this.playing
+      this.readTimes()
+      try {
+        const status = this.player.timeControlStatus
+        if (status) {
+          this.playing = status === "playing" ||
+            status === "waitingToPlayAtSpecifiedRate"
+          this.buffering = status === "waitingToPlayAtSpecifiedRate"
+        }
+      } catch { /* ignore */ }
+      if (Math.floor(this.current) !== beforeCurrent ||
+          Math.floor(this.duration) !== beforeDuration ||
+          this.playing !== beforePlaying) {
+        this.notify()
+      }
+    }, 500)
+  }
+  private stopPoll() {
+    if (this.pollTimer) clearInterval(this.pollTimer)
+    this.pollTimer = null
+  }
+}
+
+function useSession(session: PlayerSession) {
+  const [, setTick] = useState(0)
+  useEffect(() => session.subscribe(() => setTick(tick => tick + 1)), [session])
+}
+
+function PlayerIconButton({ icon, size = 20, action, disabled }: {
+  icon: string; size?: number; action: () => void; disabled?: boolean
+}) {
+  return <Button buttonStyle="plain" action={action}>
+    <Image systemName={icon} font={size} foregroundStyle="white"
+      frame={{ width: size + 20, height: size + 20 }}
+      opacity={disabled ? 0.35 : 1} />
+  </Button>
+}
+
+function ProgressRow({ session, compact }: {
+  session: PlayerSession; compact?: boolean
+}) {
+  const duration = session.duration > 0 ? session.duration : 1
+  const value = Math.min(
+    session.scrubbing ? session.scrubValue : session.current, duration)
+  return <HStack spacing={8} frame={{ maxWidth: "infinity" }}>
+    <Text font={11} foregroundStyle="white">
+      {fmtTime(session.scrubbing ? session.scrubValue : session.current)}
+    </Text>
+    <Slider min={0} max={duration} step={1} value={value}
+      onChanged={(next: number) => {
+        session.scrubValue = next
+        if (!session.scrubbing) session.scrubbing = true
+        session.notify()
+      }}
+      onEditingChanged={(editing: boolean) => {
+        if (editing) {
+          session.scrubbing = true
+          session.controls = true
+        } else {
+          session.scrubbing = false
+          session.seekTo(session.scrubValue)
+          session.showControls()
+        }
+        session.notify()
+      }}
+      frame={{ maxWidth: "infinity" }} />
+    <Text font={11} foregroundStyle="white">
+      {session.duration > 0 ? fmtTime(session.duration) : "--:--"}
+    </Text>
+    {compact ? null : null}
+  </HStack>
+}
+
+/** 画面上的手势层：单击显隐控件；全屏另有双击播放/暂停、长按 2 倍速。
+ *  单击延迟判定，避免双击时先闪两次控件显隐。 */
+function GestureLayer({ session, fullscreen, onIdleTap }: {
+  session: PlayerSession; fullscreen?: boolean; onIdleTap?: () => void
+}) {
+  const lastTapRef = useRef(0)
+  const singleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const longPressedRef = useRef(false)
+
+  function handleTap() {
+    if (longPressedRef.current) {
+      longPressedRef.current = false
+      return
+    }
+    if (session.phase === "idle" || session.phase === "failed") {
+      onIdleTap?.()
+      return
+    }
+    if (!fullscreen) {
+      session.toggleControls()
+      return
+    }
+    const now = Date.now()
+    if (now - lastTapRef.current < 320) {
+      lastTapRef.current = 0
+      if (singleTimerRef.current) clearTimeout(singleTimerRef.current)
+      singleTimerRef.current = null
+      session.togglePlay()
+      session.showControls()
+      return
+    }
+    lastTapRef.current = now
+    if (singleTimerRef.current) clearTimeout(singleTimerRef.current)
+    singleTimerRef.current = setTimeout(() => {
+      singleTimerRef.current = null
+      session.toggleControls()
+    }, 320)
+  }
+
+  return <Rectangle fill="rgba(0,0,0,0.001)"
+    frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+    onTapGesture={handleTap}
+    onLongPressGesture={fullscreen ? {
+      minDuration: 400,
+      perform: () => {
+        longPressedRef.current = true
+        session.setSpeed2(true)
+      },
+      onPressingChanged: (pressing: boolean) => {
+        if (!pressing) {
+          session.setSpeed2(false)
+          // 长按松手若没触发单击，别让标记吞掉下一次真单击。
+          setTimeout(() => { longPressedRef.current = false }, 400)
+        }
+      },
+    } : undefined} />
+}
+
+function CenterOverlay({ session, onPlay }: {
+  session: PlayerSession; onPlay: () => void
+}) {
+  if (session.phase === "loading") {
+    return <VStack spacing={8}>
+      <ProgressView progressViewStyle="circular" tint="white" />
+      <Text font="footnote" foregroundStyle="white">正在拉取…</Text>
+    </VStack>
+  }
+  if (session.phase === "failed") {
+    return <VStack spacing={10}>
+      <Text foregroundStyle="white">拉不到播放地址</Text>
+      <Button buttonStyle="plain" action={() => session.refetch()}>
+        <Text font="footnote" foregroundStyle="white"
+          padding={{ horizontal: 14, vertical: 7 }}
+          background={ACCENT} clipShape="capsule">重新拉取</Text>
+      </Button>
+    </VStack>
+  }
+  if (session.phase === "idle") {
+    return <Button buttonStyle="plain" action={onPlay}>
+      <ZStack frame={{ width: 64, height: 64 }}>
+        <Rectangle fill="rgba(0,0,0,0.55)" clipShape="circle"
+          frame={{ width: 64, height: 64 }} />
+        <Image systemName="play.fill" font={28} foregroundStyle="white"
+          offset={{ x: 2, y: 0 }} />
+      </ZStack>
+    </Button>
+  }
+  if (session.buffering && session.playing) {
+    return <ProgressView progressViewStyle="circular" tint="white" />
+  }
+  if (!session.playing && session.controls) {
+    return <Button buttonStyle="plain" action={() => session.togglePlay()}>
+      <ZStack frame={{ width: 56, height: 56 }}>
+        <Rectangle fill="rgba(0,0,0,0.45)" clipShape="circle"
+          frame={{ width: 56, height: 56 }} />
+        <Image systemName="play.fill" font={24} foregroundStyle="white"
+          offset={{ x: 2, y: 0 }} />
+      </ZStack>
+    </Button>
+  }
+  return null
+}
+
+function FullscreenPlayer({ session }: { session: PlayerSession }) {
+  useSession(session)
+  const pipStatus = useObservable()
+  const dismiss = Navigation.useDismiss()
+  const [panel, setPanel] = useState(false)
+  const episode = session.currentEpisode
+  const index = session.episodeIndex
+
+  useEffect(() => {
+    try {
+      if (runtime.Device) {
+        runtime.Device.supportedInterfaceOrientations =
+          ["landscapeLeft", "landscapeRight"]
+      }
+    } catch { /* ignore */ }
+    session.showControls()
+    return () => {
+      try {
+        if (runtime.Device) {
+          runtime.Device.supportedInterfaceOrientations =
+            runtime.Device.userConfiguredInterfaceOrientations
+        }
+      } catch { /* ignore */ }
+      session.setSpeed2(false)
+    }
+  }, [])
+
+  return <ZStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+      background="black" ignoresSafeArea>
+    {session.player
+      ? <AVPlayerView player={session.player} pipStatus={pipStatus}
+          renderingMode="layer" videoGravity="resizeAspect"
+          frame={{ maxWidth: "infinity", maxHeight: "infinity" }} />
+      : null}
+    <GestureLayer session={session} fullscreen />
+    <CenterOverlay session={session} onPlay={() => session.refetch()} />
+    {session.speed2
+      ? <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
+          padding={{ top: 54 }}>
+          <Text font="footnote" foregroundStyle="white"
+            padding={{ horizontal: 12, vertical: 5 }}
+            background="rgba(0,0,0,0.55)" clipShape="capsule">2倍速</Text>
+        </VStack>
+      : null}
+    {session.error
+      ? <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
+          padding={{ top: 54 }}>
+          <Text font="footnote" foregroundStyle="white"
+            padding={{ horizontal: 12, vertical: 5 }}
+            background="rgba(0,0,0,0.55)" clipShape="capsule">{session.error}</Text>
+        </VStack>
+      : null}
+    {session.controls
+      ? <VStack spacing={0}
+          frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+          <HStack spacing={4} padding={{ horizontal: 16, top: 14, bottom: 8 }}
+              background="rgba(0,0,0,0.45)"
+              frame={{ maxWidth: "infinity", alignment: "leading" }}>
+            <PlayerIconButton icon="chevron.down" size={20}
+              action={() => dismiss()} />
+            <Text font="subheadline" foregroundStyle="white" lineLimit={1}>
+              {session.title + (episode ? ` · 第${episode.no}集` : "")}
+            </Text>
+            <Spacer />
+            <Button buttonStyle="plain" action={() => session.refetch()}>
+              <HStack spacing={4} padding={{ horizontal: 8, vertical: 6 }}>
+                <Image systemName="arrow.counterclockwise" font={14}
+                  foregroundStyle="white" />
+                <Text font="footnote" foregroundStyle="white">重新拉取</Text>
+              </HStack>
+            </Button>
+            {session.episodes.length
+              ? <Button buttonStyle="plain" action={() => setPanel(!panel)}>
+                  <Text font="footnote" foregroundStyle="white"
+                    padding={{ horizontal: 8, vertical: 6 }}>选集</Text>
+                </Button>
+              : null}
+          </HStack>
+          <Spacer />
+          <HStack spacing={18} frame={{ maxWidth: "infinity", alignment: "center" }}>
+            {session.episodes.length
+              ? <PlayerIconButton icon="backward.end.fill" size={26}
+                  disabled={index <= 0}
+                  action={() => { if (index > 0) session.stepEpisode(-1) }} />
+              : null}
+            <PlayerIconButton icon="gobackward.15" size={28}
+              action={() => session.seekBy(-15)} />
+            <PlayerIconButton
+              icon={session.playing ? "pause.fill" : "play.fill"} size={40}
+              action={() => session.togglePlay()} />
+            <PlayerIconButton icon="goforward.15" size={28}
+              action={() => session.seekBy(15)} />
+            {session.episodes.length
+              ? <PlayerIconButton icon="forward.end.fill" size={26}
+                  disabled={index < 0 || index >= session.episodes.length - 1}
+                  action={() => {
+                    if (index < session.episodes.length - 1) {
+                      session.stepEpisode(1)
+                    }
+                  }} />
+              : null}
+          </HStack>
+          <Spacer />
+          <VStack padding={{ horizontal: 20, top: 8, bottom: 18 }}
+              background="rgba(0,0,0,0.45)">
+            <ProgressRow session={session} />
+          </VStack>
+        </VStack>
+      : null}
+    {panel && session.episodes.length
+      ? <HStack spacing={0}
+          frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "trailing" }}>
+          <Spacer />
+          <VStack alignment="leading" spacing={10}
+              frame={{ width: 330, maxHeight: "infinity" }}
+              padding={{ top: 18, leading: 16, trailing: 16, bottom: 18 }}
+              background="rgba(18,18,20,0.94)">
+            <HStack frame={{ maxWidth: "infinity" }}>
+              <Text font="headline" foregroundStyle="white">选集</Text>
+              <Spacer />
+              <PlayerIconButton icon="xmark" size={16}
+                action={() => setPanel(false)} />
+            </HStack>
+            <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+              <LazyVStack alignment="leading" spacing={8}>
+                {Array.from(
+                  { length: Math.ceil(session.episodes.length / 4) },
+                  (_, row) =>
+                    <HStack key={row} spacing={8}>
+                      {session.episodes.slice(row * 4, row * 4 + 4).map(ep =>
+                        <Button key={ep.id} buttonStyle="plain" action={() => {
+                          setPanel(false)
+                          session.playEpisode(ep.id)
+                        }}>
+                          <Text font="footnote"
+                            foregroundStyle={ep.id === session.videoId
+                              ? "white" : "rgba(255,255,255,0.85)"}
+                            frame={{ width: 66, height: 40 }}
+                            background={ep.id === session.videoId
+                              ? ACCENT : "rgba(255,255,255,0.14)"}
+                            clipShape={{ type: "rect", cornerRadius: 8 }}>
+                            {`第${ep.no}集`}
+                          </Text>
+                        </Button>)}
+                    </HStack>)}
+              </LazyVStack>
+            </ScrollView>
+          </VStack>
+        </HStack>
+      : null}
+  </ZStack>
+}
+
+async function presentFullscreen(session: PlayerSession) {
+  if (session.inFullscreen) return
+  session.inFullscreen = true
+  session.notify()
+  try {
+    await Navigation.present({
+      element: <FullscreenPlayer session={session} />,
+      modalPresentationStyle: "fullScreen",
+    })
+  } catch { /* ignore */ } finally {
+    session.inFullscreen = false
+    session.setSpeed2(false)
+    session.showControls()
+    session.notify()
+  }
+}
+
+/** 详情页内嵌播放器 + 下方重新拉取按钮。 */
+function DetailPlayer({ session, videoId, cover }: {
+  session: PlayerSession; videoId: string; cover: string
+}) {
+  useSession(session)
+  const pipStatus = useObservable()
   const width = screenWidth() - 24
   const height = Math.round(width * 9 / 16)
-  return <ZStack frame={{ width, height }}
-    background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
-    clipShape={{ type: "rect", cornerRadius: 10 }}
-    onAppear={handleAppear}>
-    {player
-      ? <AVPlayerView player={player} pipStatus={pipStatus}
-          renderingMode="controller" showsPlaybackControls
-          frame={{ maxWidth: "infinity", maxHeight: "infinity" }} />
-      : <VStack spacing={8} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
-          {status === "正在准备播放…"
-            ? <ProgressView progressViewStyle="circular" tint="white" />
-            : null}
-          <Text foregroundStyle="white">{status}</Text>
-        </VStack>}
-  </ZStack>
+
+  // 只在挂载/卸载时 attach/detach：选集切换改 videoId 不能触发 detach，
+  // 否则会把刚开始拉的新一集暂停掉。切集由 session.playEpisode 直接驱动。
+  useEffect(() => {
+    session.attach(videoId)
+    return () => session.detach()
+  }, [])
+
+  // 从相关视频返回时缓存可能已被占用：重新出现时校准到封面态，不自动拉。
+  function handleAppear() {
+    if (!session.inFullscreen) session.attach(videoId)
+  }
+
+  return <VStack alignment="leading" spacing={8}>
+    <ZStack frame={{ width, height }}
+        background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
+        clipShape={{ type: "rect", cornerRadius: 10 }}
+        onAppear={handleAppear}>
+      {session.player && !session.inFullscreen
+        ? <AVPlayerView player={session.player} pipStatus={pipStatus}
+            renderingMode="layer" videoGravity="resizeAspect"
+            frame={{ width, height }} />
+        : cover
+          ? <Image imageUrl={cover} resizable scaleToFit
+              frame={{ width, height, alignment: "center" }} />
+          : null}
+      {session.phase === "idle" || session.phase === "failed"
+        ? <Rectangle fill="rgba(0,0,0,0.35)" frame={{ width, height }} />
+        : null}
+      <GestureLayer session={session}
+        onIdleTap={() => session.pressPlay(videoId)} />
+      <CenterOverlay session={session}
+        onPlay={() => session.pressPlay(videoId)} />
+      {session.error && session.phase === "ready"
+        ? <VStack frame={{ width, height, alignment: "top" }}
+            padding={{ top: 10 }}>
+            <Text font={11} foregroundStyle="white"
+              padding={{ horizontal: 10, vertical: 4 }}
+              background="rgba(0,0,0,0.55)" clipShape="capsule">
+              {session.error}
+            </Text>
+          </VStack>
+        : null}
+      {session.phase === "ready" && session.controls && !session.inFullscreen
+        ? <VStack spacing={0} frame={{ width, height, alignment: "bottom" }}>
+            <HStack spacing={2}
+                padding={{ horizontal: 8, top: 4, bottom: 6 }}
+                background="rgba(0,0,0,0.45)"
+                frame={{ maxWidth: "infinity" }}>
+              <PlayerIconButton
+                icon={session.playing ? "pause.fill" : "play.fill"} size={18}
+                action={() => session.togglePlay()} />
+              <ProgressRow session={session} compact />
+              <PlayerIconButton
+                icon="arrow.up.left.and.arrow.down.right" size={16}
+                action={() => void presentFullscreen(session)} />
+            </HStack>
+          </VStack>
+        : null}
+    </ZStack>
+    <Button buttonStyle="plain" action={() => session.refetch()}>
+      <HStack spacing={4} padding={{ horizontal: 2, vertical: 2 }}>
+        <Image systemName="arrow.counterclockwise" font={13}
+          foregroundStyle={ACCENT} />
+        <Text font="footnote" foregroundStyle={ACCENT}>重新拉取</Text>
+      </HStack>
+    </Button>
+  </VStack>
+}
+
+function usePlayerSession(): PlayerSession {
+  const ref = useRef<PlayerSession | null>(null)
+  if (!ref.current) ref.current = new PlayerSession()
+  return ref.current
 }
 
 function TagChips({ tags, onTag }: { tags: string[]; onTag: (tag: string) => void }) {
@@ -640,6 +1293,7 @@ function VideoDetailPage({ initial }: { initial: Item }) {
   const loading = useObservable(false)
   const error = useObservable("")
   const push = useObservable<Push | null>(null)
+  const session = usePlayerSession()
 
   async function load() {
     if (loading.value) return
@@ -656,6 +1310,9 @@ function VideoDetailPage({ initial }: { initial: Item }) {
   useEffect(() => { void load() }, [])
 
   const data = detail.value
+  session.title = data?.title || initial.title
+  session.episodes = []
+  session.onEpisodeChange = null
   return <VStack spacing={0} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
       background={BG} navigationContainerBackground={BG}
       tabBarVisibility="hidden"
@@ -665,7 +1322,8 @@ function VideoDetailPage({ initial }: { initial: Item }) {
     <ScrollView frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
       <LazyVStack alignment="leading" spacing={14}
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
-        <PlayerBlock key={initial.id} videoId={initial.id} />
+        <DetailPlayer session={session} videoId={initial.id}
+          cover={initial.cover} />
         <Text font="headline">{data?.title || initial.title}</Text>
         {data?.meta
           ? <Text font="caption" foregroundStyle="secondaryLabel">{data.meta}</Text>
@@ -735,6 +1393,7 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
   const error = useObservable("")
   const episodeId = useObservable("")
   const push = useObservable<Push | null>(null)
+  const session = usePlayerSession()
 
   async function load() {
     if (loading.value) return
@@ -744,7 +1403,10 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
       const data = parseSeriesDetail(await fetchText(`/s/${initial.id}`))
       detail.setValue(data)
       if (data.episodes.length && !episodeId.value) {
-        episodeId.setValue(data.episodes[0].id)
+        // 再进同一部剧：缓存播放器停在哪集就恢复哪集，进度保留不重拉。
+        const cachedId = cachedPlayer?.videoId
+        const resume = data.episodes.find(ep => ep.id === cachedId)
+        episodeId.setValue(resume ? resume.id : data.episodes[0].id)
       }
     } catch (caught) {
       error.setValue(errorText(caught))
@@ -756,6 +1418,9 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
 
   const data = detail.value
   const currentNo = data?.episodes.find(ep => ep.id === episodeId.value)?.no
+  session.title = data?.title || initial.title
+  session.episodes = data?.episodes ?? []
+  session.onEpisodeChange = id => episodeId.setValue(id)
   return <VStack spacing={0} frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
       background={BG} navigationContainerBackground={BG}
       tabBarVisibility="hidden"
@@ -766,7 +1431,8 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
       <LazyVStack alignment="leading" spacing={14}
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
         {episodeId.value
-          ? <PlayerBlock key={episodeId.value} videoId={episodeId.value} />
+          ? <DetailPlayer session={session} videoId={episodeId.value}
+              cover={data?.cover || initial.cover} />
           : <ZStack frame={{ width: screenWidth() - 24, height: Math.round((screenWidth() - 24) * 9 / 16) }}
               background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
               clipShape={{ type: "rect", cornerRadius: 10 }}>
@@ -805,7 +1471,7 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
                 <HStack key={row} spacing={8}>
                   {data.episodes.slice(row * 4, row * 4 + 4).map(episode =>
                     <Button key={episode.id} buttonStyle="plain"
-                      action={() => episodeId.setValue(episode.id)}>
+                      action={() => session.playEpisode(episode.id)}>
                       <Text font="footnote"
                         foregroundStyle={episode.id === episodeId.value ? "white" : "primary"}
                         frame={{ width: (screenWidth() - 24 - 24) / 4, height: 40 }}

@@ -114,8 +114,9 @@ let streamUsers = 0
 
 /** 先验证清单能拿到，再把本地代理地址给 AVPlayer。拿不到抛错，界面显示拉不到播放地址。
  *  成功即占一份代理引用，离开详情页必须 releaseStream 归还。 */
-export async function prepareStream(videoId: string): Promise<string> {
-  await loadManifest(videoId)
+export async function prepareStream(videoId: string, force = false): Promise<string> {
+  // force：重新拉取时绕过清单缓存，拿新签名地址。
+  await loadManifest(videoId, force)
   const port = ensureServer()
   streamUsers += 1
   return `http://127.0.0.1:${port}/hls/${videoId}/index.m3u8`
