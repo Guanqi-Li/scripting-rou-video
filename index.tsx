@@ -1,12 +1,12 @@
 import {
-  AVPlayerView, AirPlayRoutePicker, Button, FlowLayout, HStack, Image,
+  AVPlayerView, Button, FlowLayout, HStack, Image,
   LazyHStack, LazyVStack,
   Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
   ScrollView, Slider, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
   ZStack, useEffect, useObservable, useRef, useState,
 } from "scripting"
 import {
-  Item, fetchText, matchesName, parseCards, parseCategoryPage, parseHome,
+  Item, fetchBytes, fetchText, matchesName, parseCards, parseCategoryPage, parseHome,
   parseSearchCounts, parseSearchHome, parseSeriesDetail, parseSeriesTags,
   parseSiblings, parseTotal, parseVideoDetail, toSimplified,
 } from "./core"
@@ -54,6 +54,12 @@ const runtime = globalThis as {
       loadNaturalSize(): Promise<{ width: number; height: number }>
       loadPreferredTransform(): Promise<{ a: number; b: number }>
     }[]>
+  }
+  // AirPlay 是运行时全局（Scripting 3.2.2+），不从 scripting 导入。
+  AirPlay?: {
+    presentRoutePicker(options?: {
+      prioritizesVideoDevices?: boolean
+    }): Promise<void>
   }
   // Dialog 是运行时全局，不从 scripting 导入（导入得到 undefined）。
   Dialog?: {
@@ -490,14 +496,18 @@ type CachedPlayer = {
   videoId: string
   player: AVPlayerInstance
   owner: object | null   // 当前使用它的 PlayerSession；离开详情后置空
+  session: PlayerSession | null   // 同步暂停状态回界面用
   portrait: boolean | null   // 视频本身是否竖向；null=还没探到
 }
 let cachedPlayer: CachedPlayer | null = null
 
 /** 只暂停缓存播放器，不释放：保留进度，重新点进同一视频不重拉地址。
- *  由 destination() 的 pop 信号调用。 */
+ *  由 destination() 的 pop 信号调用。必须连 session 状态一起同步，
+ *  只 pause 播放器的话再进来图标还显示播放中、要点两次才能继续
+ *  （v2.2.0 实测）。 */
 function pauseCachedPlayer() {
   try { cachedPlayer?.player.pause() } catch { /* ignore */ }
+  cachedPlayer?.session?.syncPausedOutside()
 }
 
 function releaseCachedPlayer() {
@@ -548,9 +558,13 @@ class PlayerSession {
   speed = 1            // 底部栏选的倍速，持续生效
   speed2 = false       // 长按临时 2 倍速
   portrait: boolean | null = null   // 当前视频是否竖向，全屏方向按它定
+  hintPortrait: boolean | null = null   // 封面宽高兜底（单视频才用）
+  panelOpen = false   // 全屏选集面板打开时不自动隐藏控件
   inFullscreen = false
   private gen = 0
   private wantPlay = false
+  private resumeAt = 0
+  private streamUrl = ""
   private mounted = false
   private listeners = new Set<() => void>()
   private pollTimer: ReturnType<typeof setInterval> | null = null
@@ -569,6 +583,33 @@ class PlayerSession {
     const index = this.episodeIndex
     return index >= 0 ? this.episodes[index] : null
   }
+  /** 全屏方向：本地视频尺寸优先，封面兜底，都没有为 null（不锁方向）。 */
+  get orientationPortrait(): boolean | null {
+    return this.portrait ?? this.hintPortrait
+  }
+
+  /** 外部暂停（返回主界面 pop）后同步状态：图标显示播放三角，
+   *  再进来点一次就能继续，不用先点暂停再点播放。 */
+  syncPausedOutside() {
+    this.wantPlay = false
+    this.playing = false
+    this.buffering = false
+    this.speed2 = false
+    this.controls = true
+    this.clearHideTimer()
+    this.notify()
+  }
+
+  setPanelOpen(open: boolean) {
+    this.panelOpen = open
+    if (open) {
+      this.controls = true
+      this.clearHideTimer()
+    } else {
+      this.scheduleHide()
+    }
+    this.notify()
+  }
 
   /** 详情页挂载：缓存里正是这个视频就接管（暂停态、保留进度、不拉流），
    *  否则停在封面 + 播放按钮，什么都不拉。 */
@@ -582,16 +623,27 @@ class PlayerSession {
     if (cached && cached.videoId === this.videoId &&
         (cached.owner === null || cached.owner === this.owner)) {
       cached.owner = this.owner
+      cached.session = this
       if (this.player !== cached.player) {
         this.player = cached.player
         this.phase = "ready"
         this.ended = false
         this.error = ""
-        this.playing = false
         this.portrait = cached.portrait
         this.attachCallbacks(cached.player)
         this.readTimes()
       }
+      // 图标必须与播放器实际状态一致：返回时已被暂停就显示播放三角，
+      // 点一次继续。同一 session 被导航保留时 playing 可能还是旧值。
+      const status = (() => {
+        try { return cached.player.timeControlStatus } catch { return undefined }
+      })()
+      const actuallyPlaying = status === "playing" ||
+        status === "waitingToPlayAtSpecifiedRate"
+      this.wantPlay = actuallyPlaying
+      this.playing = actuallyPlaying
+      this.buffering = status === "waitingToPlayAtSpecifiedRate"
+      if (!actuallyPlaying) this.controls = true
       this.startPoll()
     } else if (this.player && cachedPlayer?.player !== this.player) {
       // 缓存已被相关视频占用、本页播放器已释放：回到封面，点播放重拉。
@@ -614,8 +666,7 @@ class PlayerSession {
       try { this.player.pause() } catch { /* ignore */ }
       if (cachedPlayer.owner === this.owner) cachedPlayer.owner = null
     }
-    this.playing = false
-    this.speed2 = false   // 只清标记，绝不在暂停时写 rate（见 pause 注释）
+    this.syncPausedOutside()
   }
 
   /** 点内嵌播放按钮：已就绪就接着播（播完则从头），否则拉流后播。 */
@@ -651,6 +702,7 @@ class PlayerSession {
 
   async load(videoId: string, force: boolean) {
     const gen = ++this.gen
+    if (videoId !== this.videoId) this.hintPortrait = null
     this.videoId = videoId
     this.phase = "loading"
     this.playing = false
@@ -664,6 +716,7 @@ class PlayerSession {
     if (!force && cached && cached.videoId === videoId &&
         (cached.owner === null || cached.owner === this.owner)) {
       cached.owner = this.owner
+      cached.session = this
       this.player = cached.player
       this.phase = "ready"
       this.portrait = cached.portrait
@@ -730,9 +783,12 @@ class PlayerSession {
     }
     cachedPlayer = {
       videoId, player: av, owner: this.mounted ? this.owner : null,
-      portrait: streamPortrait,
+      session: this, portrait: streamPortrait,
     }
     this.player = av
+    this.streamUrl = stream
+    // 方向在拉流时已从本地第一片读好并缓存（prepareStream），
+    // 点全屏直接用；极端情况下没拿到才在就绪后探轨道兜底。
     this.portrait = streamPortrait
     this.phase = "ready"
     if (streamPortrait === null) void this.probePortrait(videoId, stream)
@@ -744,11 +800,14 @@ class PlayerSession {
     this.notify()
   }
 
-  /** 清单里没写宽高时，探一次视频轨道的实际尺寸定全屏方向。 */
-  private async probePortrait(videoId: string, stream: string) {
+  /** 本地分片没读到尺寸时的兜底：探播放轨道。HLS 轨道在 iOS 上
+   *  经常返回空，所以这只是兜底，主方案是 prepareStream 读分片。
+   *  用 127.0.0.1 地址探，避开局域网地址的本地网络限制。 */
+  async probePortrait(videoId: string, stream: string) {
     try {
-      if (!runtime.AVAsset) return
-      const tracks = await new runtime.AVAsset(stream).loadTracks("video")
+      if (!runtime.AVAsset || this.portrait !== null) return
+      const local = stream.replace(/http:\/\/[^/]+/, "http://127.0.0.1")
+      const tracks = await new runtime.AVAsset(local).loadTracks("video")
       if (!tracks.length) return
       const size = await tracks[0].loadNaturalSize()
       let width = size.width
@@ -763,12 +822,52 @@ class PlayerSession {
         cachedPlayer.portrait = this.portrait
       }
       this.notify()
-    } catch { /* 探不到就默认横屏 */ }
+    } catch { /* 探不到就不锁方向，封面兜底 */ }
+  }
+
+  /** 封面宽高兜底（只单视频调用；剧集封面是海报不能代表每集）。
+   *  本地尺寸拿到后以本地为准，这里只填 hintPortrait。 */
+  async probeCoverHint(cover: string) {
+    if (!cover || this.hintPortrait !== null) return
+    try {
+      const bytes = await fetchBytes(cover)
+      let width = 0
+      let height = 0
+      if (bytes[0] === 0x89 && bytes[1] === 0x50) {
+        // PNG IHDR
+        const view = new DataView(bytes.buffer, bytes.byteOffset)
+        width = view.getUint32(16)
+        height = view.getUint32(20)
+      } else {
+        // JPEG SOF0/1/2
+        let i = 2
+        while (i + 9 < bytes.length) {
+          if (bytes[i] !== 0xff) { i++; continue }
+          const marker = bytes[i + 1]
+          if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+            height = (bytes[i + 5] << 8) | bytes[i + 6]
+            width = (bytes[i + 7] << 8) | bytes[i + 8]
+            break
+          }
+          const length = (bytes[i + 2] << 8) | bytes[i + 3]
+          if (length < 2) break
+          i += 2 + length
+        }
+      }
+      if (width > 0 && height > 0) {
+        this.hintPortrait = height > width
+        this.notify()
+      }
+    } catch { /* ignore */ }
   }
 
   private attachCallbacks(av: AVPlayerInstance) {
     av.onReadyToPlay = () => {
       if (this.player !== av) return
+      // 播放器一就绪就确认方向（拉流时没读到的在这里补探一次）。
+      if (this.portrait === null && this.streamUrl) {
+        void this.probePortrait(this.videoId, this.streamUrl)
+      }
       this.readTimes()
       if (this.wantPlay && this.mounted && !this.playing) this.resume()
       this.notify()
@@ -820,6 +919,7 @@ class PlayerSession {
   resume() {
     if (!this.player) return
     this.wantPlay = true
+    this.resumeAt = Date.now()
     this.ended = false
     // 用 defaultRate 定起播速度，不直接写 rate：给暂停中的播放器写
     // 非零 rate 等于恢复播放，正是 v2.0.0 暂停失效的根因（长按手势
@@ -846,7 +946,10 @@ class PlayerSession {
 
   togglePlay() {
     if (this.phase !== "ready" || !this.player) return
-    if (this.wantPlay) this.pause()
+    // 以播放器实际状态为准：已被外部暂停时点一次就继续。
+    let status: string | undefined
+    try { status = this.player.timeControlStatus } catch { /* ignore */ }
+    if (this.wantPlay && status !== "paused") this.pause()
     else {
       if (this.ended) this.seekTo(0)
       this.resume()
@@ -908,7 +1011,7 @@ class PlayerSession {
 
   private scheduleHide() {
     this.clearHideTimer()
-    if (!this.playing) return
+    if (!this.playing || this.panelOpen) return
     this.hideTimer = setTimeout(() => {
       this.controls = false
       this.notify()
@@ -949,6 +1052,12 @@ class PlayerSession {
           if (!this.wantPlay && status === "playing") {
             try { this.player.pause() } catch { /* ignore */ }
           }
+          // 系统层面暂停（返回/来电等）后同步图标；起播后 1.5 秒内
+          // 状态可能短暂报 paused，不误判。
+          if (this.wantPlay && status === "paused" &&
+              Date.now() - this.resumeAt > 1500 && !this.ended) {
+            this.syncPausedOutside()
+          }
         }
       } catch { /* ignore */ }
       if (Math.floor(this.current) !== beforeCurrent ||
@@ -969,12 +1078,15 @@ function useSession(session: PlayerSession) {
   useEffect(() => session.subscribe(() => setTick(tick => tick + 1)), [session])
 }
 
-function PlayerIconButton({ icon, size = 20, action, disabled }: {
+function PlayerIconButton({ icon, size = 20, action, disabled, hitSize }: {
   icon: string; size?: number; action: () => void; disabled?: boolean
+  hitSize?: number   // 点击范围边长（图标大小不变）
 }) {
+  const hit = hitSize ?? size + 20
   return <Button buttonStyle="plain" action={action}>
     <Image systemName={icon} font={size} foregroundStyle="white"
-      frame={{ width: size + 20, height: size + 20 }}
+      frame={{ width: hit, height: hit }}
+      contentShape="rect"
       shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}
       opacity={disabled ? 0.35 : 1} />
   </Button>
@@ -1057,7 +1169,13 @@ function GestureLayer({ session, fullscreen, onIdleTap }: {
       return
     }
     if (!fullscreen) {
-      session.toggleControls()
+      // 小窗单击画面就播放/暂停并显示控件，不用双击。
+      if (session.phase === "ready") {
+        session.togglePlay()
+        session.showControls()
+      } else {
+        session.toggleControls()
+      }
       return
     }
     const now = Date.now()
@@ -1151,18 +1269,53 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
   const [panel, setPanel] = useState(false)
   const episode = session.currentEpisode
 
-  // 全屏方向按视频本身：竖视频竖屏、横视频横屏，探不到默认横屏；
-  // 全屏里切集方向变了也跟着换。退出先强制竖屏把详情页转回来，
-  // 再延迟恢复用户配置（直接恢复配置时设备还横着，详情页右半边被挡）。
+  // 全屏方向按视频本身：拉流/就绪时已从本地读好尺寸并缓存，进全屏
+  // 直接用；竖视频竖屏、横视频横屏。极端情况下还没拿到就先不锁
+  // （横竖都行），尺寸一到立刻转过来，哪怕已在全屏里。切集同理。
+  // 退出先强制竖屏把详情页转回来，再延迟恢复用户配置。
+  const orientationPortrait = session.orientationPortrait
   useEffect(() => {
     try {
       if (runtime.Device) {
-        runtime.Device.supportedInterfaceOrientations = session.portrait
-          ? ["portrait"]
-          : ["landscapeLeft", "landscapeRight"]
+        runtime.Device.supportedInterfaceOrientations =
+          orientationPortrait === null
+            ? ["allButUpsideDown"]
+            : orientationPortrait
+              ? ["portrait"]
+              : ["landscapeLeft", "landscapeRight"]
       }
     } catch { /* ignore */ }
-  }, [session.portrait])
+  }, [orientationPortrait])
+  // 选集面板打开期间不自动隐藏控件（也不会被 3 秒计时关掉）。
+  useEffect(() => {
+    session.setPanelOpen(panel)
+    return () => session.setPanelOpen(false)
+  }, [panel])
+  // 投屏：普通按钮调系统隔空播放面板，点了必有反应；打不开给提示。
+  // （之前的 AirPlayRoutePicker 在手势层上点了没反应，换掉。）
+  async function presentAirPlay() {
+    try {
+      if (!runtime.AirPlay?.presentRoutePicker) {
+        throw new Error("当前版本不支持投屏")
+      }
+      await runtime.AirPlay.presentRoutePicker({
+        prioritizesVideoDevices: true,
+      })
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "未知错误"
+      try {
+        if (runtime.Dialog) {
+          await runtime.Dialog.alert({
+            title: "投屏打不开", message, buttonLabel: "知道了",
+          })
+          return
+        }
+      } catch { /* ignore */ }
+      session.error = `投屏打不开：${message}`
+      session.showControls()
+    }
+  }
+
   useEffect(() => {
     session.showControls()
     return () => {
@@ -1213,7 +1366,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
           frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
           <HStack spacing={4} padding={{ horizontal: 16, top: 14, bottom: 8 }}
               frame={{ maxWidth: "infinity", alignment: "leading" }}>
-            <PlayerIconButton icon="chevron.down" size={20}
+            <PlayerIconButton icon="chevron.down" size={20} hitSize={64}
               action={() => dismiss()} />
             <Text font="subheadline" foregroundStyle="white" lineLimit={1}
               shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}>
@@ -1267,17 +1420,27 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
                       ? "checkmark" : undefined}
                     action={() => session.setSpeed(value)} />)}
               </Menu>
-              <AirPlayRoutePicker prioritizesVideoDevices
-                tintColor="white" activeTintColor="white"
-                accessibilityLabel="投屏"
-                frame={{ width: 40, height: 40 }}
-                shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }} />
+              <Button buttonStyle="plain"
+                  action={() => void presentAirPlay()}>
+                <HStack spacing={4} padding={{ horizontal: 10, vertical: 6 }}
+                    background="rgba(0,0,0,0.35)" clipShape="capsule"
+                    contentShape="capsule">
+                  <Image systemName="airplayvideo" font={13}
+                    foregroundStyle="white" />
+                  <Text font="footnote" foregroundStyle="white">投屏</Text>
+                </HStack>
+              </Button>
             </HStack>
           </VStack>
         </VStack>
       : null}
     {panel && session.episodes.length
-      ? <HStack spacing={0}
+      ? <ZStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
+          {/* 点空白处收起选集 */}
+          <Rectangle fill="rgba(0,0,0,0.001)"
+            frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+            onTapGesture={() => setPanel(false)} />
+          <HStack spacing={0}
           frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "trailing" }}>
           <Spacer />
           <VStack alignment="leading" spacing={10}
@@ -1315,13 +1478,22 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
               </LazyVStack>
             </ScrollView>
           </VStack>
-        </HStack>
+          </HStack>
+        </ZStack>
       : null}
   </ZStack>
 }
 
 async function presentFullscreen(session: PlayerSession) {
   if (session.inFullscreen) return
+  // 方向正常在拉流/就绪时已缓存好，直接用；极端情况下还没拿到，
+  // 最多短等 1.2 秒，还没有就先进全屏不锁方向，拿到再转。
+  if (session.orientationPortrait === null) {
+    const deadline = Date.now() + 1200
+    while (session.orientationPortrait === null && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
   session.inFullscreen = true
   session.notify()
   try {
@@ -1354,8 +1526,9 @@ async function presentFullscreen(session: PlayerSession) {
 }
 
 /** 详情页内嵌播放器：点中间播放就在小框里播，点全屏按钮才进全屏。 */
-function DetailPlayer({ session, videoId, cover }: {
+function DetailPlayer({ session, videoId, cover, coverHint }: {
   session: PlayerSession; videoId: string; cover: string
+  coverHint?: boolean   // 单视频封面宽高可作方向兜底；剧集海报不行
 }) {
   useSession(session)
   const pipStatus = useObservable()
@@ -1366,6 +1539,7 @@ function DetailPlayer({ session, videoId, cover }: {
   // 否则会把刚开始拉的新一集暂停掉。切集由 session.playEpisode 直接驱动。
   useEffect(() => {
     session.attach(videoId)
+    if (coverHint) void session.probeCoverHint(cover)
     return () => session.detach()
   }, [])
 
@@ -1493,7 +1667,7 @@ function VideoDetailPage({ initial }: { initial: Item }) {
       <LazyVStack alignment="leading" spacing={14}
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
         <DetailPlayer session={session} videoId={initial.id}
-          cover={initial.cover} />
+          cover={initial.cover} coverHint />
         <HStack spacing={10} alignment="center"
             frame={{ maxWidth: "infinity" }}>
           <Text font="headline"
