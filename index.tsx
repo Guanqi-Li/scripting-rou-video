@@ -1,5 +1,5 @@
 import {
-  AVPlayerView, Button, FlowLayout, HStack, Image,
+  AVPlayerView, Button, FlowLayout, GeometryReader, HStack, Image,
   LazyHStack, LazyVStack,
   Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
   ScrollView, Slider, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
@@ -1374,7 +1374,36 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
     }
   }, [])
 
-  return <ZStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+  // 上下栏间距按当前设备安全区自适应，不写死：灵动岛/刘海/无刘海/iPad
+  // 系统给的安全区都不同，读出来加小边距即可。GeometryReader 在
+  // ignoresSafeArea 的 ZStack 外层读，拿到的是真实安全区。
+  // 横屏取 max(原间距, 安全区+边距)，避开左右刘海/Home 条且观感接近原样；
+  // 拿不到安全区时回退基础边距。
+  return <GeometryReader>{proxy => {
+    const insets = proxy?.safeAreaInsets
+    const hasInsets = !!insets
+      && [insets.top, insets.bottom, insets.leading, insets.trailing]
+        .every(value => typeof value === "number" && isFinite(value))
+    const margin = 8
+    const topPadding = hasInsets
+      ? (orientationPortrait
+        ? insets.top + margin
+        : Math.max(14, insets.top + margin))
+      : 14
+    const bottomPadding = hasInsets
+      ? (orientationPortrait
+        ? insets.bottom + margin
+        : Math.max(14, insets.bottom + margin))
+      : 14
+    const topLeading = hasInsets
+      ? Math.max(16, insets.leading + margin) : 16
+    const topTrailing = hasInsets
+      ? Math.max(16, insets.trailing + margin) : 16
+    const bottomLeading = hasInsets
+      ? Math.max(20, insets.leading + margin) : 20
+    const bottomTrailing = hasInsets
+      ? Math.max(20, insets.trailing + margin) : 20
+    return <ZStack frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
       background="black" ignoresSafeArea>
     {session.player
       ? <AVPlayerView player={session.player} pipStatus={pipStatus}
@@ -1402,7 +1431,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
     {session.controls
       ? <VStack spacing={0}
           frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
-          <HStack spacing={4} padding={{ horizontal: 16, top: orientationPortrait ? 58 : 14, bottom: 8 }}
+          <HStack spacing={4} padding={{ leading: topLeading, trailing: topTrailing, top: topPadding, bottom: 8 }}
               frame={{ maxWidth: "infinity", alignment: "leading" }}>
             <PlayerIconButton icon="chevron.down" size={20} hitSize={64}
               action={() => dismiss()} />
@@ -1432,7 +1461,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
               action={() => session.seekBy(15)} />
           </HStack>
           <Spacer />
-          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: orientationPortrait ? 30 : 14 }}>
+          <VStack spacing={4} padding={{ leading: bottomLeading, trailing: bottomTrailing, top: 8, bottom: bottomPadding }}>
             <ProgressRow session={session} showNext />
             <HStack spacing={6} frame={{ maxWidth: "infinity" }}>
               <Spacer />
@@ -1496,7 +1525,8 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
               </HStack>}
         </ZStack>
       : null}
-  </ZStack>
+    </ZStack>
+  }}</GeometryReader>
 }
 
 async function presentFullscreen(session: PlayerSession) {
