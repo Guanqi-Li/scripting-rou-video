@@ -975,35 +975,41 @@ function PlayerIconButton({ icon, size = 20, action, disabled }: {
   return <Button buttonStyle="plain" action={action}>
     <Image systemName={icon} font={size} foregroundStyle="white"
       frame={{ width: size + 20, height: size + 20 }}
+      shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}
       opacity={disabled ? 0.35 : 1} />
   </Button>
 }
 
-/** 全屏中间三按钮：液态玻璃圆钮 + 半透明深色底，白画面上也看得清，
- *  点击范围就是整个圆。 */
-function GlassCircleButton({ icon, size, diameter, action }: {
+/** 全屏中间三按钮：纯白色图标 + 黑底阴影，不要液态玻璃；
+ *  点击范围保持整个圆的直径大小。 */
+function CenterIconButton({ icon, size, diameter, action }: {
   icon: string; size: number; diameter: number; action: () => void
 }) {
   return <Button buttonStyle="plain" action={action}>
-    <ZStack frame={{ width: diameter, height: diameter }}
-        contentShape="circle"
-        glassEffect={{ type: "rect", cornerRadius: diameter / 2 }}>
-      <Rectangle fill="rgba(0,0,0,0.35)" clipShape="circle"
-        frame={{ width: diameter, height: diameter }} />
-      <Image systemName={icon} font={size} foregroundStyle="white"
-        frame={{ width: diameter, height: diameter }} />
-    </ZStack>
+    <Image systemName={icon} font={size} foregroundStyle="white"
+      frame={{ width: diameter, height: diameter }}
+      contentShape="circle"
+      shadow={{ color: "rgba(0,0,0,0.85)", radius: 5, x: 0, y: 1 }} />
   </Button>
 }
 
-function ProgressRow({ session, compact }: {
-  session: PlayerSession; compact?: boolean
+function ProgressRow({ session, compact, showNext }: {
+  session: PlayerSession; compact?: boolean; showNext?: boolean
 }) {
+  const index = session.episodeIndex
+  const hasNext = session.episodes.length > 0 &&
+    index >= 0 && index < session.episodes.length - 1
   const duration = session.duration > 0 ? session.duration : 1
   const value = Math.min(
     session.scrubbing ? session.scrubValue : session.current, duration)
   return <HStack spacing={8} frame={{ maxWidth: "infinity" }}>
-    <Text font={11} foregroundStyle="white">
+    {showNext
+      ? <PlayerIconButton icon="forward.end.fill" size={18}
+          disabled={!hasNext}
+          action={() => { if (hasNext) session.stepEpisode(1) }} />
+      : null}
+    <Text font={11} foregroundStyle="white"
+      shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}>
       {fmtTime(session.scrubbing ? session.scrubValue : session.current)}
     </Text>
     <Slider min={0} max={duration} step={1} value={value}
@@ -1024,7 +1030,8 @@ function ProgressRow({ session, compact }: {
         session.notify()
       }}
       frame={{ maxWidth: "infinity" }} />
-    <Text font={11} foregroundStyle="white">
+    <Text font={11} foregroundStyle="white"
+      shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}>
       {session.duration > 0 ? fmtTime(session.duration) : "--:--"}
     </Text>
     {compact ? null : null}
@@ -1123,7 +1130,7 @@ function CenterOverlay({ session, onPlay, fullscreen }: {
   if (session.buffering && session.playing) {
     return <ProgressView progressViewStyle="circular" tint="white" />
   }
-  // 全屏暂停时中间已有液态玻璃播放钮，不再叠一个。
+  // 全屏暂停时中间已有播放钮，不再叠一个。
   if (!fullscreen && !session.playing && session.controls) {
     return <Button buttonStyle="plain" action={() => session.togglePlay()}>
       <ZStack frame={{ width: 56, height: 56 }}>
@@ -1143,7 +1150,6 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
   const dismiss = Navigation.useDismiss()
   const [panel, setPanel] = useState(false)
   const episode = session.currentEpisode
-  const index = session.episodeIndex
 
   // 全屏方向按视频本身：竖视频竖屏、横视频横屏，探不到默认横屏；
   // 全屏里切集方向变了也跟着换。退出先强制竖屏把详情页转回来，
@@ -1206,16 +1212,17 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
       ? <VStack spacing={0}
           frame={{ maxWidth: "infinity", maxHeight: "infinity" }}>
           <HStack spacing={4} padding={{ horizontal: 16, top: 14, bottom: 8 }}
-              background="rgba(0,0,0,0.45)"
               frame={{ maxWidth: "infinity", alignment: "leading" }}>
             <PlayerIconButton icon="chevron.down" size={20}
               action={() => dismiss()} />
-            <Text font="subheadline" foregroundStyle="white" lineLimit={1}>
+            <Text font="subheadline" foregroundStyle="white" lineLimit={1}
+              shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }}>
               {session.title + (episode ? ` · 第${episode.no}集` : "")}
             </Text>
             <Spacer />
             <Button buttonStyle="plain" action={() => session.refetch()}>
-              <HStack spacing={4} padding={{ horizontal: 8, vertical: 6 }}>
+              <HStack spacing={4} padding={{ horizontal: 10, vertical: 6 }}
+                  background="rgba(0,0,0,0.35)" clipShape="capsule">
                 <Image systemName="arrow.counterclockwise" font={14}
                   foregroundStyle="white" />
                 <Text font="footnote" foregroundStyle="white">重新拉取</Text>
@@ -1224,45 +1231,33 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
           </HStack>
           <Spacer />
           <HStack spacing={36} frame={{ maxWidth: "infinity", alignment: "center" }}>
-            <GlassCircleButton icon="gobackward.15" size={28} diameter={64}
+            <CenterIconButton icon="gobackward.15" size={28} diameter={64}
               action={() => session.seekBy(-15)} />
-            <GlassCircleButton
+            <CenterIconButton
               icon={session.playing ? "pause.fill" : "play.fill"}
               size={34} diameter={76}
               action={() => session.togglePlay()} />
-            <GlassCircleButton icon="goforward.15" size={28} diameter={64}
+            <CenterIconButton icon="goforward.15" size={28} diameter={64}
               action={() => session.seekBy(15)} />
           </HStack>
           <Spacer />
-          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: 14 }}
-              background="rgba(0,0,0,0.45)">
-            <ProgressRow session={session} />
+          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: 14 }}>
+            <ProgressRow session={session} showNext />
             <HStack spacing={6} frame={{ maxWidth: "infinity" }}>
               <Spacer />
-              {session.episodes.length
-                ? <PlayerIconButton icon="backward.end.fill" size={20}
-                    disabled={index <= 0}
-                    action={() => { if (index > 0) session.stepEpisode(-1) }} />
-                : null}
-              {session.episodes.length
-                ? <PlayerIconButton icon="forward.end.fill" size={20}
-                    disabled={index < 0 ||
-                      index >= session.episodes.length - 1}
-                    action={() => {
-                      if (index < session.episodes.length - 1) {
-                        session.stepEpisode(1)
-                      }
-                    }} />
-                : null}
-              {session.episodes.length
-                ? <Button buttonStyle="plain" action={() => setPanel(!panel)}>
-                    <Text font="footnote" foregroundStyle="white"
-                      padding={{ horizontal: 8, vertical: 8 }}>选集</Text>
-                  </Button>
-                : null}
+              <Button buttonStyle="plain"
+                  action={() => {
+                    if (session.episodes.length) setPanel(!panel)
+                  }}>
+                <Text font="footnote" foregroundStyle="white"
+                  padding={{ horizontal: 10, vertical: 6 }}
+                  background="rgba(0,0,0,0.35)" clipShape="capsule"
+                  opacity={session.episodes.length ? 1 : 0.35}>选集</Text>
+              </Button>
               <Menu label={
                 <Text font="footnote" foregroundStyle="white"
-                  padding={{ horizontal: 8, vertical: 8 }}>
+                  padding={{ horizontal: 10, vertical: 6 }}
+                  background="rgba(0,0,0,0.35)" clipShape="capsule">
                   {`倍速 ${session.speed}x`}
                 </Text>
               }>
@@ -1275,7 +1270,8 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
               <AirPlayRoutePicker prioritizesVideoDevices
                 tintColor="white" activeTintColor="white"
                 accessibilityLabel="投屏"
-                frame={{ width: 40, height: 40 }} />
+                frame={{ width: 40, height: 40 }}
+                shadow={{ color: "rgba(0,0,0,0.85)", radius: 4, x: 0, y: 1 }} />
             </HStack>
           </VStack>
         </VStack>
