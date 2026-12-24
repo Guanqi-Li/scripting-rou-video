@@ -23,9 +23,16 @@ const runtime = globalThis as {
     internalServerError(): unknown
   }
   Data?: { fromUint8Array(bytes: Uint8Array): unknown }
+  Device?: {
+    networkInterfaces(): Record<string, {
+      address: string; family: string; isInternal: boolean
+    }[]>
+  }
 }
 
-type ManifestCache = { text: string; segments: string[]; at: number }
+type ManifestCache = {
+  text: string; segments: string[]; at: number; portrait: boolean | null
+}
 const manifests = new Map<string, ManifestCache>()
 const MANIFEST_TTL = 10 * 60 * 1000
 
@@ -38,7 +45,13 @@ async function loadManifest(videoId: string, force = false): Promise<ManifestCac
   if (!text.startsWith("#EXTM3U")) throw new Error("播放清单格式不对")
   const segments = text.split(/\r?\n/).filter(line => /^https?:\/\//.test(line.trim()))
   if (!segments.length) throw new Error("播放清单没有分片")
-  const entry = { text, segments, at: Date.now() }
+  // 清单若带 RESOLUTION 就直接定方向；没有则由播放器探轨道尺寸。
+  const resolution = /RESOLUTION=(\d+)x(\d+)/.exec(text)
+  const entry = {
+    text, segments, at: Date.now(),
+    portrait: resolution
+      ? Number(resolution[2]) > Number(resolution[1]) : null,
+  }
   manifests.set(videoId, entry)
   return entry
 }
@@ -112,14 +125,44 @@ function ensureServer(): number {
 // 旧的离开不能把新的代理关掉；最后一个使用者归还时才停服务器。
 let streamUsers = 0
 
+/** 手机在 WiFi 里的局域网 IPv4（en0 优先）；拿不到返回 null。
+ *  投屏时电视要连到手机上的本地服务拿解包后的流，127.0.0.1 电视连不上，
+ *  所以播放地址用局域网地址拼（本机播也通），分片在清单里是相对地址，
+ *  电视会按同一个主机来拿。 */
+function lanAddress(): string | null {
+  try {
+    const interfaces = runtime.Device?.networkInterfaces() ?? {}
+    const names = Object.keys(interfaces).sort((a, b) =>
+      (a === "en0" ? -1 : 0) - (b === "en0" ? -1 : 0))
+    for (const name of names) {
+      if (name === "lo0") continue
+      for (const item of interfaces[name] ?? []) {
+        if (item.family !== "IPv4" || item.isInternal) continue
+        if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/
+            .test(item.address)) {
+          return item.address
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return null
+}
+
 /** 先验证清单能拿到，再把本地代理地址给 AVPlayer。拿不到抛错，界面显示拉不到播放地址。
- *  成功即占一份代理引用，离开详情页必须 releaseStream 归还。 */
-export async function prepareStream(videoId: string, force = false): Promise<string> {
+ *  成功即占一份代理引用，离开详情页必须 releaseStream 归还。
+ *  地址优先用局域网 IP（投屏电视能连），拿不到回退 127.0.0.1。 */
+export async function prepareStream(
+  videoId: string, force = false,
+): Promise<{ url: string; portrait: boolean | null }> {
   // force：重新拉取时绕过清单缓存，拿新签名地址。
-  await loadManifest(videoId, force)
+  const entry = await loadManifest(videoId, force)
   const port = ensureServer()
   streamUsers += 1
-  return `http://127.0.0.1:${port}/hls/${videoId}/index.m3u8`
+  const host = lanAddress() ?? "127.0.0.1"
+  return {
+    url: `http://${host}:${port}/hls/${videoId}/index.m3u8`,
+    portrait: entry.portrait,
+  }
 }
 
 /** 归还一份代理引用；没有使用者时停掉本地服务器并清清单缓存。 */

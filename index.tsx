@@ -1,5 +1,6 @@
 import {
-  AVPlayerView, Button, FlowLayout, HStack, Image, LazyHStack, LazyVStack,
+  AVPlayerView, AirPlayRoutePicker, Button, FlowLayout, HStack, Image,
+  LazyHStack, LazyVStack,
   Menu, Navigation, NavigationStack, Picker, ProgressView, Rectangle, Script,
   ScrollView, Slider, Spacer, Tab as NativeTab, TabView, Text, TextField, VStack,
   ZStack, useEffect, useObservable, useRef, useState,
@@ -33,6 +34,8 @@ const runtime = globalThis as {
     stop(): void
     dispose(): void
     rate: number
+    defaultRate?: number
+    allowsExternalPlayback?: boolean
     currentTime: number
     duration: number
     timeControlStatus?: string
@@ -45,6 +48,12 @@ const runtime = globalThis as {
     screen: { width: number; height: number }
     supportedInterfaceOrientations: string[]
     userConfiguredInterfaceOrientations: string[]
+  }
+  AVAsset?: new (url: string) => {
+    loadTracks(mediaType?: string): Promise<{
+      loadNaturalSize(): Promise<{ width: number; height: number }>
+      loadPreferredTransform(): Promise<{ a: number; b: number }>
+    }[]>
   }
   // Dialog 是运行时全局，不从 scripting 导入（导入得到 undefined）。
   Dialog?: {
@@ -77,6 +86,12 @@ function expandTransition(): Trans | undefined {
   } catch { return undefined }
 }
 const screenWidth = () => runtime.Device?.screen.width ?? 390
+// 详情页永远竖屏：退出全屏瞬间屏幕尺寸可能还是横屏的，取短边当宽度，
+// 避免播放器/选集/推荐按横屏宽度排版、右半边被挡住。
+const portraitWidth = () => {
+  const screen = runtime.Device?.screen
+  return screen ? Math.min(screen.width, screen.height) : 390
+}
 const ACCENT = "#e11d48"
 const BG = "#ffffff"
 const errorText = (error: unknown) =>
@@ -475,6 +490,7 @@ type CachedPlayer = {
   videoId: string
   player: AVPlayerInstance
   owner: object | null   // 当前使用它的 PlayerSession；离开详情后置空
+  portrait: boolean | null   // 视频本身是否竖向；null=还没探到
 }
 let cachedPlayer: CachedPlayer | null = null
 
@@ -529,7 +545,9 @@ class PlayerSession {
   scrubbing = false
   scrubValue = 0
   controls = true
-  speed2 = false
+  speed = 1            // 底部栏选的倍速，持续生效
+  speed2 = false       // 长按临时 2 倍速
+  portrait: boolean | null = null   // 当前视频是否竖向，全屏方向按它定
   inFullscreen = false
   private gen = 0
   private wantPlay = false
@@ -570,6 +588,7 @@ class PlayerSession {
         this.ended = false
         this.error = ""
         this.playing = false
+        this.portrait = cached.portrait
         this.attachCallbacks(cached.player)
         this.readTimes()
       }
@@ -596,7 +615,7 @@ class PlayerSession {
       if (cachedPlayer.owner === this.owner) cachedPlayer.owner = null
     }
     this.playing = false
-    this.speed2 = false
+    this.speed2 = false   // 只清标记，绝不在暂停时写 rate（见 pause 注释）
   }
 
   /** 点内嵌播放按钮：已就绪就接着播（播完则从头），否则拉流后播。 */
@@ -647,6 +666,7 @@ class PlayerSession {
       cached.owner = this.owner
       this.player = cached.player
       this.phase = "ready"
+      this.portrait = cached.portrait
       this.attachCallbacks(cached.player)
       this.readTimes()
       this.startPoll()
@@ -656,9 +676,13 @@ class PlayerSession {
     }
     releaseCachedPlayer()
     this.player = null
+    this.portrait = null
     let stream: string
+    let streamPortrait: boolean | null = null
     try {
-      stream = await prepareStream(videoId, force)
+      const prepared = await prepareStream(videoId, force)
+      stream = prepared.url
+      streamPortrait = prepared.portrait
     } catch {
       if (gen === this.gen) {
         this.phase = "failed"
@@ -677,12 +701,24 @@ class PlayerSession {
       const audio = (globalThis as { SharedAudioSession?: {
         setCategory(c: string, o: string[]): Promise<void>
         setActive(a: boolean): Promise<void>
+        configure?(options: {
+          category: string; mode?: string; routeSharingPolicy?: string
+        }): Promise<void>
       } }).SharedAudioSession
-      await audio?.setCategory("playback", [])
+      // longFormVideo 让系统隔空播放按长视频处理；不支持就退回旧设置。
+      if (audio?.configure) {
+        await audio.configure({
+          category: "playback", mode: "moviePlayback",
+          routeSharingPolicy: "longFormVideo",
+        })
+      } else {
+        await audio?.setCategory("playback", [])
+      }
       await audio?.setActive(true)
     } catch { /* ignore */ }
     if (gen !== this.gen) { releaseStream(); return }
     const av = new runtime.AVPlayer()
+    try { av.allowsExternalPlayback = true } catch { /* ignore */ }
     if (!av.setSource(stream)) {
       try { av.dispose() } catch { /* ignore */ }
       releaseStream()
@@ -694,15 +730,40 @@ class PlayerSession {
     }
     cachedPlayer = {
       videoId, player: av, owner: this.mounted ? this.owner : null,
+      portrait: streamPortrait,
     }
     this.player = av
+    this.portrait = streamPortrait
     this.phase = "ready"
+    if (streamPortrait === null) void this.probePortrait(videoId, stream)
     this.current = 0
     this.duration = 0
     this.attachCallbacks(av)
     this.startPoll()
     if (this.wantPlay && this.mounted) this.resume()
     this.notify()
+  }
+
+  /** 清单里没写宽高时，探一次视频轨道的实际尺寸定全屏方向。 */
+  private async probePortrait(videoId: string, stream: string) {
+    try {
+      if (!runtime.AVAsset) return
+      const tracks = await new runtime.AVAsset(stream).loadTracks("video")
+      if (!tracks.length) return
+      const size = await tracks[0].loadNaturalSize()
+      let width = size.width
+      let height = size.height
+      try {
+        const t = await tracks[0].loadPreferredTransform()
+        if (Math.abs(t.b) > Math.abs(t.a)) { width = size.height; height = size.width }
+      } catch { /* ignore */ }
+      if (!width || !height || this.videoId !== videoId) return
+      this.portrait = height > width
+      if (cachedPlayer?.videoId === videoId) {
+        cachedPlayer.portrait = this.portrait
+      }
+      this.notify()
+    } catch { /* 探不到就默认横屏 */ }
   }
 
   private attachCallbacks(av: AVPlayerInstance) {
@@ -714,9 +775,19 @@ class PlayerSession {
     }
     av.onTimeControlStatusChanged = (status: string) => {
       if (this.player !== av) return
-      this.playing = status === "playing" ||
-        status === "waitingToPlayAtSpecifiedRate"
-      this.buffering = status === "waitingToPlayAtSpecifiedRate"
+      // 用户意图为准：已暂停却报在播（长按松手写 rate 等误恢复），
+      // 立刻再暂停，图标不被状态回调带偏。
+      if (!this.wantPlay &&
+          (status === "playing" ||
+           status === "waitingToPlayAtSpecifiedRate")) {
+        try { av.pause() } catch { /* ignore */ }
+        this.playing = false
+        this.buffering = false
+        this.notify()
+        return
+      }
+      this.buffering = status === "waitingToPlayAtSpecifiedRate" &&
+        this.wantPlay
       if (status === "playing") this.error = ""
       this.notify()
     }
@@ -750,7 +821,12 @@ class PlayerSession {
     if (!this.player) return
     this.wantPlay = true
     this.ended = false
-    try { this.player.rate = this.speed2 ? 2 : 1 } catch { /* ignore */ }
+    // 用 defaultRate 定起播速度，不直接写 rate：给暂停中的播放器写
+    // 非零 rate 等于恢复播放，正是 v2.0.0 暂停失效的根因（长按手势
+    // 松手回调无条件把 rate 写回 1，刚暂停就被顶回去播）。
+    try {
+      this.player.defaultRate = this.speed2 ? 2 : this.speed
+    } catch { /* ignore */ }
     try { this.player.play() } catch { /* ignore */ }
     this.playing = true
     this.scheduleHide()
@@ -759,6 +835,7 @@ class PlayerSession {
 
   pause() {
     this.wantPlay = false
+    this.speed2 = false
     try { this.player?.pause() } catch { /* ignore */ }
     this.playing = false
     this.buffering = false
@@ -769,11 +846,24 @@ class PlayerSession {
 
   togglePlay() {
     if (this.phase !== "ready" || !this.player) return
-    if (this.playing) this.pause()
+    if (this.wantPlay) this.pause()
     else {
       if (this.ended) this.seekTo(0)
       this.resume()
     }
+  }
+
+  /** 底部栏倍速：选了持续生效。只在正在播时写 rate，暂停时只记下，
+   *  下次起播用 defaultRate 带上，绝不靠写 rate 把暂停顶成播放。 */
+  setSpeed(value: number) {
+    this.speed = value
+    try {
+      if (this.player) this.player.defaultRate = value
+      if (this.player && this.wantPlay && !this.speed2) {
+        this.player.rate = value
+      }
+    } catch { /* ignore */ }
+    this.showControls()
   }
 
   seekTo(seconds: number) {
@@ -792,9 +882,14 @@ class PlayerSession {
   }
 
   setSpeed2(on: boolean) {
-    if (on && !this.playing) return   // 暂停时长按不误播
+    if (on && !this.wantPlay) return   // 暂停时长按不误播
     this.speed2 = on
-    try { if (this.player) this.player.rate = on ? 2 : 1 } catch { /* ignore */ }
+    // 松手回到所选倍速；暂停状态绝不写 rate，否则等于恢复播放。
+    try {
+      if (this.player && this.wantPlay) {
+        this.player.rate = on ? 2 : this.speed
+      }
+    } catch { /* ignore */ }
     this.notify()
   }
 
@@ -848,9 +943,12 @@ class PlayerSession {
       try {
         const status = this.player.timeControlStatus
         if (status) {
-          this.playing = status === "playing" ||
+          // 轮询只同步缓冲状态，不覆盖用户暂停/播放意图。
+          this.buffering = this.wantPlay &&
             status === "waitingToPlayAtSpecifiedRate"
-          this.buffering = status === "waitingToPlayAtSpecifiedRate"
+          if (!this.wantPlay && status === "playing") {
+            try { this.player.pause() } catch { /* ignore */ }
+          }
         }
       } catch { /* ignore */ }
       if (Math.floor(this.current) !== beforeCurrent ||
@@ -878,6 +976,23 @@ function PlayerIconButton({ icon, size = 20, action, disabled }: {
     <Image systemName={icon} font={size} foregroundStyle="white"
       frame={{ width: size + 20, height: size + 20 }}
       opacity={disabled ? 0.35 : 1} />
+  </Button>
+}
+
+/** 全屏中间三按钮：液态玻璃圆钮 + 半透明深色底，白画面上也看得清，
+ *  点击范围就是整个圆。 */
+function GlassCircleButton({ icon, size, diameter, action }: {
+  icon: string; size: number; diameter: number; action: () => void
+}) {
+  return <Button buttonStyle="plain" action={action}>
+    <ZStack frame={{ width: diameter, height: diameter }}
+        contentShape="circle"
+        glassEffect={{ type: "rect", cornerRadius: diameter / 2 }}>
+      <Rectangle fill="rgba(0,0,0,0.35)" clipShape="circle"
+        frame={{ width: diameter, height: diameter }} />
+      <Image systemName={icon} font={size} foregroundStyle="white"
+        frame={{ width: diameter, height: diameter }} />
+    </ZStack>
   </Button>
 }
 
@@ -965,7 +1080,9 @@ function GestureLayer({ session, fullscreen, onIdleTap }: {
         session.setSpeed2(true)
       },
       onPressingChanged: (pressing: boolean) => {
-        if (!pressing) {
+        // 只有真长按触发过才恢复速度：普通点按松手也会走这里，
+        // 无条件恢复会把刚点的暂停顶回去（v2.0.0 暂停失效根因）。
+        if (!pressing && longPressedRef.current) {
           session.setSpeed2(false)
           // 长按松手若没触发单击，别让标记吞掉下一次真单击。
           setTimeout(() => { longPressedRef.current = false }, 400)
@@ -974,8 +1091,8 @@ function GestureLayer({ session, fullscreen, onIdleTap }: {
     } : undefined} />
 }
 
-function CenterOverlay({ session, onPlay }: {
-  session: PlayerSession; onPlay: () => void
+function CenterOverlay({ session, onPlay, fullscreen }: {
+  session: PlayerSession; onPlay: () => void; fullscreen?: boolean
 }) {
   if (session.phase === "loading") {
     return <VStack spacing={8}>
@@ -1006,7 +1123,8 @@ function CenterOverlay({ session, onPlay }: {
   if (session.buffering && session.playing) {
     return <ProgressView progressViewStyle="circular" tint="white" />
   }
-  if (!session.playing && session.controls) {
+  // 全屏暂停时中间已有液态玻璃播放钮，不再叠一个。
+  if (!fullscreen && !session.playing && session.controls) {
     return <Button buttonStyle="plain" action={() => session.togglePlay()}>
       <ZStack frame={{ width: 56, height: 56 }}>
         <Rectangle fill="rgba(0,0,0,0.45)" clipShape="circle"
@@ -1027,19 +1145,32 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
   const episode = session.currentEpisode
   const index = session.episodeIndex
 
+  // 全屏方向按视频本身：竖视频竖屏、横视频横屏，探不到默认横屏；
+  // 全屏里切集方向变了也跟着换。退出先强制竖屏把详情页转回来，
+  // 再延迟恢复用户配置（直接恢复配置时设备还横着，详情页右半边被挡）。
   useEffect(() => {
     try {
       if (runtime.Device) {
-        runtime.Device.supportedInterfaceOrientations =
-          ["landscapeLeft", "landscapeRight"]
+        runtime.Device.supportedInterfaceOrientations = session.portrait
+          ? ["portrait"]
+          : ["landscapeLeft", "landscapeRight"]
       }
     } catch { /* ignore */ }
+  }, [session.portrait])
+  useEffect(() => {
     session.showControls()
     return () => {
       try {
         if (runtime.Device) {
-          runtime.Device.supportedInterfaceOrientations =
-            runtime.Device.userConfiguredInterfaceOrientations
+          runtime.Device.supportedInterfaceOrientations = ["portrait"]
+          const configured = runtime.Device.userConfiguredInterfaceOrientations
+          setTimeout(() => {
+            try {
+              if (runtime.Device) {
+                runtime.Device.supportedInterfaceOrientations = configured
+              }
+            } catch { /* ignore */ }
+          }, 700)
         }
       } catch { /* ignore */ }
       session.setSpeed2(false)
@@ -1054,7 +1185,7 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
           frame={{ maxWidth: "infinity", maxHeight: "infinity" }} />
       : null}
     <GestureLayer session={session} fullscreen />
-    <CenterOverlay session={session} onPlay={() => session.refetch()} />
+    <CenterOverlay session={session} fullscreen onPlay={() => session.refetch()} />
     {session.speed2
       ? <VStack frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
           padding={{ top: 54 }}>
@@ -1090,41 +1221,62 @@ function FullscreenPlayer({ session }: { session: PlayerSession }) {
                 <Text font="footnote" foregroundStyle="white">重新拉取</Text>
               </HStack>
             </Button>
-            {session.episodes.length
-              ? <Button buttonStyle="plain" action={() => setPanel(!panel)}>
-                  <Text font="footnote" foregroundStyle="white"
-                    padding={{ horizontal: 8, vertical: 6 }}>选集</Text>
-                </Button>
-              : null}
           </HStack>
           <Spacer />
-          <HStack spacing={18} frame={{ maxWidth: "infinity", alignment: "center" }}>
-            {session.episodes.length
-              ? <PlayerIconButton icon="backward.end.fill" size={26}
-                  disabled={index <= 0}
-                  action={() => { if (index > 0) session.stepEpisode(-1) }} />
-              : null}
-            <PlayerIconButton icon="gobackward.15" size={28}
+          <HStack spacing={36} frame={{ maxWidth: "infinity", alignment: "center" }}>
+            <GlassCircleButton icon="gobackward.15" size={28} diameter={64}
               action={() => session.seekBy(-15)} />
-            <PlayerIconButton
-              icon={session.playing ? "pause.fill" : "play.fill"} size={40}
+            <GlassCircleButton
+              icon={session.playing ? "pause.fill" : "play.fill"}
+              size={34} diameter={76}
               action={() => session.togglePlay()} />
-            <PlayerIconButton icon="goforward.15" size={28}
+            <GlassCircleButton icon="goforward.15" size={28} diameter={64}
               action={() => session.seekBy(15)} />
-            {session.episodes.length
-              ? <PlayerIconButton icon="forward.end.fill" size={26}
-                  disabled={index < 0 || index >= session.episodes.length - 1}
-                  action={() => {
-                    if (index < session.episodes.length - 1) {
-                      session.stepEpisode(1)
-                    }
-                  }} />
-              : null}
           </HStack>
           <Spacer />
-          <VStack padding={{ horizontal: 20, top: 8, bottom: 18 }}
+          <VStack spacing={4} padding={{ horizontal: 20, top: 8, bottom: 14 }}
               background="rgba(0,0,0,0.45)">
             <ProgressRow session={session} />
+            <HStack spacing={6} frame={{ maxWidth: "infinity" }}>
+              <Spacer />
+              {session.episodes.length
+                ? <PlayerIconButton icon="backward.end.fill" size={20}
+                    disabled={index <= 0}
+                    action={() => { if (index > 0) session.stepEpisode(-1) }} />
+                : null}
+              {session.episodes.length
+                ? <PlayerIconButton icon="forward.end.fill" size={20}
+                    disabled={index < 0 ||
+                      index >= session.episodes.length - 1}
+                    action={() => {
+                      if (index < session.episodes.length - 1) {
+                        session.stepEpisode(1)
+                      }
+                    }} />
+                : null}
+              {session.episodes.length
+                ? <Button buttonStyle="plain" action={() => setPanel(!panel)}>
+                    <Text font="footnote" foregroundStyle="white"
+                      padding={{ horizontal: 8, vertical: 8 }}>选集</Text>
+                  </Button>
+                : null}
+              <Menu label={
+                <Text font="footnote" foregroundStyle="white"
+                  padding={{ horizontal: 8, vertical: 8 }}>
+                  {`倍速 ${session.speed}x`}
+                </Text>
+              }>
+                {[0.5, 1, 2, 3].map(value =>
+                  <Button key={value} title={`${value} 倍速`}
+                    systemImage={session.speed === value
+                      ? "checkmark" : undefined}
+                    action={() => session.setSpeed(value)} />)}
+              </Menu>
+              <AirPlayRoutePicker prioritizesVideoDevices
+                tintColor="white" activeTintColor="white"
+                accessibilityLabel="投屏"
+                frame={{ width: 40, height: 40 }} />
+            </HStack>
           </VStack>
         </VStack>
       : null}
@@ -1184,18 +1336,34 @@ async function presentFullscreen(session: PlayerSession) {
   } catch { /* ignore */ } finally {
     session.inFullscreen = false
     session.setSpeed2(false)
+    // 退出全屏先强制竖屏，详情页转回来后再恢复用户配置；
+    // 延迟再通知一次，让内嵌播放器按竖屏宽度重排。
+    try {
+      if (runtime.Device) {
+        runtime.Device.supportedInterfaceOrientations = ["portrait"]
+        const configured = runtime.Device.userConfiguredInterfaceOrientations
+        setTimeout(() => {
+          try {
+            if (runtime.Device) {
+              runtime.Device.supportedInterfaceOrientations = configured
+            }
+          } catch { /* ignore */ }
+          session.notify()
+        }, 700)
+      }
+    } catch { /* ignore */ }
     session.showControls()
     session.notify()
   }
 }
 
-/** 详情页内嵌播放器 + 下方重新拉取按钮。 */
+/** 详情页内嵌播放器：点中间播放就在小框里播，点全屏按钮才进全屏。 */
 function DetailPlayer({ session, videoId, cover }: {
   session: PlayerSession; videoId: string; cover: string
 }) {
   useSession(session)
   const pipStatus = useObservable()
-  const width = screenWidth() - 24
+  const width = portraitWidth() - 24
   const height = Math.round(width * 9 / 16)
 
   // 只在挂载/卸载时 attach/detach：选集切换改 videoId 不能触发 detach，
@@ -1257,14 +1425,20 @@ function DetailPlayer({ session, videoId, cover }: {
           </VStack>
         : null}
     </ZStack>
-    <Button buttonStyle="plain" action={() => session.refetch()}>
-      <HStack spacing={4} padding={{ horizontal: 2, vertical: 2 }}>
-        <Image systemName="arrow.counterclockwise" font={13}
-          foregroundStyle={ACCENT} />
-        <Text font="footnote" foregroundStyle={ACCENT}>重新拉取</Text>
-      </HStack>
-    </Button>
   </VStack>
+}
+
+/** 详情页标题行最右边的重新拉取胶囊按钮（视频/剧集详情共用）。 */
+function RefetchCapsule({ session }: { session: PlayerSession }) {
+  return <Button buttonStyle="plain" action={() => session.refetch()}>
+    <HStack spacing={4} padding={{ horizontal: 12, vertical: 6 }}
+        background="rgba(225,29,72,0.10)" clipShape="capsule"
+        contentShape="capsule">
+      <Image systemName="arrow.counterclockwise" font={12}
+        foregroundStyle={ACCENT} />
+      <Text font="footnote" foregroundStyle={ACCENT}>重新拉取</Text>
+    </HStack>
+  </Button>
 }
 
 function usePlayerSession(): PlayerSession {
@@ -1324,7 +1498,14 @@ function VideoDetailPage({ initial }: { initial: Item }) {
         padding={{ top: 12, leading: 12, trailing: 12, bottom: 40 }}>
         <DetailPlayer session={session} videoId={initial.id}
           cover={initial.cover} />
-        <Text font="headline">{data?.title || initial.title}</Text>
+        <HStack spacing={10} alignment="center"
+            frame={{ maxWidth: "infinity" }}>
+          <Text font="headline"
+            frame={{ maxWidth: "infinity", alignment: "leading" }}>
+            {data?.title || initial.title}
+          </Text>
+          <RefetchCapsule session={session} />
+        </HStack>
         {data?.meta
           ? <Text font="caption" foregroundStyle="secondaryLabel">{data.meta}</Text>
           : null}
@@ -1433,16 +1614,22 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
         {episodeId.value
           ? <DetailPlayer session={session} videoId={episodeId.value}
               cover={data?.cover || initial.cover} />
-          : <ZStack frame={{ width: screenWidth() - 24, height: Math.round((screenWidth() - 24) * 9 / 16) }}
+          : <ZStack frame={{ width: portraitWidth() - 24, height: Math.round((portraitWidth() - 24) * 9 / 16) }}
               background={{ style: "black", shape: { type: "rect", cornerRadius: 10 } }}
               clipShape={{ type: "rect", cornerRadius: 10 }}>
               {loading.value
                 ? <ProgressView progressViewStyle="circular" tint="white" />
                 : <Text foregroundStyle="white">拉不到播放地址</Text>}
             </ZStack>}
-        <Text font="headline">
-          {(data?.title || initial.title) + (currentNo ? ` · 第${currentNo}集` : "")}
-        </Text>
+        <HStack spacing={10} alignment="center"
+            frame={{ maxWidth: "infinity" }}>
+          <Text font="headline"
+              frame={{ maxWidth: "infinity", alignment: "leading" }}>
+            {(data?.title || initial.title) +
+              (currentNo ? ` · 第${currentNo}集` : "")}
+          </Text>
+          <RefetchCapsule session={session} />
+        </HStack>
         {data?.meta
           ? <Text font="caption" foregroundStyle="secondaryLabel">{data.meta}</Text>
           : initial.meta
@@ -1474,7 +1661,7 @@ function SeriesDetailPage({ initial }: { initial: Item }) {
                       action={() => session.playEpisode(episode.id)}>
                       <Text font="footnote"
                         foregroundStyle={episode.id === episodeId.value ? "white" : "primary"}
-                        frame={{ width: (screenWidth() - 24 - 24) / 4, height: 40 }}
+                        frame={{ width: (portraitWidth() - 24 - 24) / 4, height: 40 }}
                         background={episode.id === episodeId.value
                           ? ACCENT : "rgba(120,120,128,0.14)"}
                         clipShape={{ type: "rect", cornerRadius: 8 }}>
